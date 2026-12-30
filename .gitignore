@@ -3,3 +3,4 @@ dist/
 *.db-shm
 *.db-wal
 routes.gen.blood
+vena-sqlite/vendor/sqlite3.c

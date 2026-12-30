@@ -19,7 +19,8 @@ of your mistakes at compile time.
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
 > Blood 0.0.27 (pre-alpha upstream). Workspace tests: **32/32 green**
-> (`blood test`). The bundled example app — SSR pages, JSON API, SQLite
+> (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
+> example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
 > compiles to a **~2.0 MB native binary** including the vendored SQLite
 > amalgamation. "Vena" is a working name (the vein that carries blood);
@@ -189,6 +190,7 @@ WebSocket client checks against the example app):
 From the repository root:
 
 ```sh
+./scripts/fetch-sqlite.sh   # once: SQLite amalgamation (public domain, checksum-verified)
 blood build example.main -o /tmp/vena-example
 PORT=3000 DB_PATH=example.db /tmp/vena-example
 # vena listening on http://0.0.0.0:3000 (8 workers)

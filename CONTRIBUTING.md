@@ -24,6 +24,7 @@ Prerequisites: Blood 0.0.27 on your `PATH`, plus a C toolchain for
 `blood build` (the SQLite amalgamation compiles with the app).
 
 ```sh
+./scripts/fetch-sqlite.sh   # once: SQLite amalgamation (public domain, checksum-verified)
 blood test        # whole workspace — must stay green (32 tests)
 blood check       # ownership / effects / capability checker
 blood build example.main -o /tmp/vena-example
