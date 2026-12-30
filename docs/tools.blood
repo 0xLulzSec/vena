@@ -250,20 +250,20 @@ priv fn tools_page(ctx: vena.Context) -> str {
 <label for="enc-text">Text</label><textarea id="enc-text" placeholder="hello vena"></textarea>
 <label for="enc-pass">Password</label><input id="enc-pass" type="password" autocomplete="off">
 <div class="tool-row"><button class="button" id="btn-encrypt" type="button">Encrypt</button><button class="button ghost" id="btn-decrypt" type="button">Decrypt</button></div>
-<div class="tool-out" id="enc-out" aria-live="polite"></div>
+<label>Result</label><div class="tool-out" id="enc-out" aria-live="polite">Result will appear here</div><div class="tool-row"><button class="button ghost" id="btn-enc-copy" type="button">Copy result</button><button class="button ghost" id="btn-enc-use" type="button">Use as input</button></div>
 </div>
 <div class="tool-card">
 <h2>Hash</h2>
 <label for="hash-text">Text</label><textarea id="hash-text" placeholder="abc"></textarea>
 <label for="hash-key">HMAC key (optional)</label><input id="hash-key" type="text" autocomplete="off">
 <div class="tool-row"><button class="button" id="btn-hash" type="button">Hash</button></div>
-<div class="tool-out" id="hash-out" aria-live="polite"></div>
+<label>Result</label><div class="tool-out" id="hash-out" aria-live="polite">Result will appear here</div>
 </div>
 <div class="tool-card">
 <h2>Password generator</h2>
 <label for="pw-length">Length</label><input id="pw-length" type="number" value="20" min="8" max="128">
 <div class="tool-row"><button class="button" id="btn-password" type="button">Generate</button><button class="button ghost" id="btn-password-copy" type="button">Copy</button></div>
-<div class="tool-out" id="pw-out" aria-live="polite"></div>
+<label>Result</label><div class="tool-out" id="pw-out" aria-live="polite">Result will appear here</div>
 </div>
 <div class="tool-card">
 <h2>Base64 / hex</h2>
@@ -271,7 +271,7 @@ priv fn tools_page(ctx: vena.Context) -> str {
 <label for="enc2-mode">Mode</label>
 <select id="enc2-mode"><option value="base64">base64 encode</option><option value="base64-decode">base64 decode</option><option value="hex">hex encode</option><option value="hex-decode">hex decode</option></select>
 <div class="tool-row"><button class="button" id="btn-encode" type="button">Convert</button></div>
-<div class="tool-out" id="enc2-out" aria-live="polite"></div>
+<label>Result</label><div class="tool-out" id="enc2-out" aria-live="polite">Result will appear here</div>
 </div>
 </div>
 <h2>Code for every language</h2>
@@ -303,10 +303,12 @@ async function postJson(url, body) {
 }
 const $ = (id) => document.getElementById(id);
 $('btn-encrypt').onclick = async () => {
+  $('enc-out').textContent = 'Encrypting…';
   try { const d = await postJson('/api/tools/encrypt', {text: $('enc-text').value, password: $('enc-pass').value}); $('enc-out').textContent = d.ciphertext; }
   catch (e) { $('enc-out').textContent = 'Error: ' + e.message; }
 };
 $('btn-decrypt').onclick = async () => {
+  $('enc-out').textContent = 'Decrypting…';
   try { const d = await postJson('/api/tools/decrypt', {ciphertext: $('enc-text').value, password: $('enc-pass').value}); $('enc-out').textContent = d.text; }
   catch (e) { $('enc-out').textContent = 'Error: ' + e.message; }
 };
@@ -330,6 +332,8 @@ function showSnippet() {
 }
 $('snippet-lang').onchange = showSnippet;
 $('btn-snippet-copy').onclick = () => navigator.clipboard.writeText($('snippet-out').textContent);
+$('btn-enc-copy').onclick = () => navigator.clipboard.writeText($('enc-out').textContent);
+$('btn-enc-use').onclick = () => { $('enc-text').value = $('enc-out').textContent; };
 showSnippet();
 </script>
 "#

@@ -175,7 +175,7 @@ html, body { overflow-x: hidden; }
 .tool-row { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1rem; align-items: center; }
 .tool-row .button { flex: 1 1 auto; text-align: center; }
 .tool-out { margin-top: 1rem; font-family: "SFMono-Regular", Consolas, monospace; font-size: .82rem; color: #ffd7dc; overflow-wrap: anywhere; white-space: pre-wrap; }
-.tool-out:empty { display: none; }
+.tool-out { background: var(--code); border: 1px solid var(--line); border-radius: 12px; padding: .8rem .85rem; min-height: 52px; }
 #snippet-lang { width: auto; flex: 1 1 220px; }
 #snippet-out { font-size: .84rem; }
 @media (max-width: 900px) { .tool-grid { grid-template-columns: 1fr; } }
