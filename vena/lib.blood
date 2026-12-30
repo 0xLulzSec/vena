@@ -66,10 +66,11 @@ pub struct Context {
     sessions: Option<std.sync.Shared<std.sync.Mutex<SessionStore>>> = .None,
     queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = .None,
     db_actor: Option<std.sync.Sink<DbRequest>> = .None,
+    channels: Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> = .None,
 }
 
 priv fn close_ctx(move ctx: Context) {
-    let Context { request, params, db, sessions, queue, db_actor } = move ctx
+    let Context { request, params, db, sessions, queue, db_actor, channels } = move ctx
     match move db {
         .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
@@ -84,6 +85,10 @@ priv fn close_ctx(move ctx: Context) {
     }
     match move db_actor {
         .Some(sink) => std.sync.Sink.release(move sink),
+        .None => (),
+    }
+    match move channels {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
     }
 }
@@ -205,6 +210,7 @@ pub struct App {
     routes: Vec<Route> = [],
     pages: Vec<PageRoute> = [],
     ws_routes: Vec<WsRoute> = [],
+    live_routes: Vec<LiveRoute> = [],
     befores: Vec<fn(Context) -> Option<Response>> = [],
     afters: Vec<fn(Context, move Response) -> Response> = [],
     layout: Option<fn(Context, move str) -> str> = .None,
@@ -213,6 +219,7 @@ pub struct App {
     sessions: Option<std.sync.Shared<std.sync.Mutex<SessionStore>>> = .None,
     queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = .None,
     db_actor: Option<std.sync.Sink<DbRequest>> = .None,
+    channels: Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> = .None,
 }
 
 pub fn App.with_db(mut app: App, move db: std.sync.Shared<std.sync.Mutex<MemoryDb>>) {
@@ -252,8 +259,17 @@ pub fn App.with_db_actor(mut app: App, move sink: std.sync.Sink<DbRequest>) {
     app.db_actor = .Some(sink)
 }
 
+pub fn App.with_channels(mut app: App, move channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) {
+    let old = move app.channels
+    match move old {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    app.channels = .Some(channels)
+}
+
 pub fn App.close(move app: App) {
-    let App { db, sessions, queue, db_actor, .. } = move app
+    let App { db, sessions, queue, db_actor, channels, .. } = move app
     match move db {
         .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
@@ -268,6 +284,10 @@ pub fn App.close(move app: App) {
     }
     match move db_actor {
         .Some(sink) => std.sync.Sink.release(move sink),
+        .None => (),
+    }
+    match move channels {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
     }
 }
@@ -289,11 +309,15 @@ priv fn make_ctx(app: App, move request: Request, params: Vec<(str, str)>) -> Co
         .Some(sink) => .Some(std.sync.Sink.share(sink)),
         .None => .None,
     }
-    Context { request: move request, params: params.clone(), db, sessions, queue, db_actor }
+    let channels: Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> = match app.channels {
+        .Some(handle) => .Some(handle.share()),
+        .None => .None,
+    }
+    Context { request: move request, params: params.clone(), db, sessions, queue, db_actor, channels }
 }
 
 pub fn App.new() -> App {
-    App { routes: [], pages: [], ws_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None }
+    App { routes: [], pages: [], ws_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, channels: .None }
 }
 
 // API route handlers, Next.js route.ts style.
@@ -425,6 +449,21 @@ pub fn App.handle(app: App, move request: Request) -> Response {
                 return move out
             }
             j += 1
+        }
+    }
+    if request.method == .Get {
+        let live_html = app.live_render(move request.clone())
+        if live_html is .Some(inner) {
+            let ctx = make_ctx(app, move request.clone(), [])
+            let early = run_befores(app, ctx)
+            if early is .Some(resp) {
+                let out: Response = run_afters(app, ctx, move resp.clone()).clone()
+                close_ctx(move ctx)
+                return move out
+            }
+            let out: Response = run_afters(app, ctx, move Response.html(200, live_page_html(request.path, inner))).clone()
+            close_ctx(move ctx)
+            return move out
         }
     }
     if request.method == .Options && allowed.len() > 0 {

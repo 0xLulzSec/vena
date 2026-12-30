@@ -1,0 +1,716 @@
+namespace vena_postgres
+
+// Postgres driver for Vena: pure Blood wire protocol over std sockets,
+// no FFI, no libpq. Auth: trust, cleartext, MD5 (pure Blood MD5), and
+// SCRAM-SHA-256 (std.crypto SHA-256/HMAC). Extended query protocol with
+// bound parameters ($1..$n) everywhere; simple query for DDL/migrations.
+//
+// Same actor protocol as vena-sqlite: run_actor consumes vena.DbRequest,
+// so handlers keep using ctx.sqlite_insert(...) etc. unchanged — the
+// prefix names the protocol, not the engine. One connection per actor;
+// operations serialize, exactly like the SQLite actor.
+
+pub struct Config {
+    host: str = "127.0.0.1",
+    port: u64 = 5432,
+    user: str = "postgres",
+    password: str = "",
+    database: str = "postgres",
+}
+
+pub linear struct Conn {
+    fd: std.os.Fd,
+    buffer: Vec<u8> = [],
+    error: str = "",
+    backend_pid: i64 = 0,
+}
+
+// ---- wire codec (pure, unit-tested) ----
+
+priv fn push_u32(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn push_cstr(mut out: Vec<u8>, s: str) {
+    for b in std.bytes.of_str(s) { out.push(b) }
+    out.push(0)
+}
+
+priv fn framed(kind: u8, payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    push_u32(mut out, payload.len() + 4)
+    for b in payload { out.push(b) }
+    out
+}
+
+pub fn encode_startup(user: str, database: str) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_u32(mut payload, 196608)
+    push_cstr(mut payload, "user")
+    push_cstr(mut payload, user)
+    push_cstr(mut payload, "database")
+    push_cstr(mut payload, database)
+    push_cstr(mut payload, "client_encoding")
+    push_cstr(mut payload, "UTF8")
+    payload.push(0)
+    let out: Vec<u8> = []
+    push_u32(mut out, payload.len() + 4)
+    for b in payload { out.push(b) }
+    out
+}
+
+pub fn encode_simple_query(sql: str) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_cstr(mut payload, sql)
+    framed(81, payload)
+}
+
+pub fn encode_password(password: str) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_cstr(mut payload, password)
+    framed(112, payload)
+}
+
+pub fn encode_sasl_initial(mechanism: str, initial: str) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_cstr(mut payload, mechanism)
+    push_u32(mut payload, initial.len())
+    for b in std.bytes.of_str(initial) { payload.push(b) }
+    framed(112, payload)
+}
+
+pub fn encode_sasl_response(response: str) -> Vec<u8> {
+    framed(112, std.bytes.of_str(response))
+}
+
+priv fn param_text(value: vena.DbValue) -> Option<str> {
+    match value {
+        .Null => .None,
+        .Int(v) => .Some("${v}"),
+        .Real(v) => .Some("${v}"),
+        .Bool(v) => .Some(if v { "t" } else { "f" }),
+        .Text(v) => .Some(v.clone()),
+    }
+}
+
+// Parse + Bind + Describe + Execute + Sync, unnamed statement/portal.
+pub fn encode_extended(sql: str, params: Vec<vena.DbValue>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let parse: Vec<u8> = []
+    parse.push(0)
+    push_cstr(mut parse, sql)
+    push_u16(mut parse, params.len())
+    for param in params {
+        let oid: u64 = match param {
+            .Bool(_) => 16,
+            .Int(_) => 20,
+            .Real(_) => 701,
+            .Text(_) => 25,
+            .Null => 0,
+        }
+        push_u32(mut parse, oid)
+    }
+    for b in framed(80, parse) { out.push(b) }
+    let bind: Vec<u8> = []
+    bind.push(0)
+    bind.push(0)
+    push_u16(mut bind, 0)
+    push_u16(mut bind, params.len())
+    for param in params {
+        match param_text(param) {
+            .None => push_u32(mut bind, 4294967295),
+            .Some(text) => {
+                push_u32(mut bind, text.len())
+                for b in std.bytes.of_str(text) { bind.push(b) }
+            }
+        }
+    }
+    push_u16(mut bind, 0)
+    for b in framed(66, bind) { out.push(b) }
+    let describe: Vec<u8> = [80, 0]
+    for b in framed(68, describe) { out.push(b) }
+    let execute: Vec<u8> = [0]
+    push_u32(mut execute, 0)
+    for b in framed(69, execute) { out.push(b) }
+    for b in framed(83, []) { out.push(b) }
+    out
+}
+
+pub fn encode_terminate() -> Vec<u8> {
+    framed(88, [])
+}
+
+// Decode one backend message from the head of buffer.
+// Returns (type byte, payload, bytes consumed) or None if incomplete.
+pub fn decode_message(buffer: Vec<u8>) -> Option<(u64, Vec<u8>, u64)> {
+    if buffer.len() < 5 { return .None }
+    let len: u64 = (buffer[1].to_u64() << 24) | (buffer[2].to_u64() << 16) | (buffer[3].to_u64() << 8) | buffer[4].to_u64()
+    if len < 4 || buffer.len() < len + 1 { return .None }
+    .Some((buffer[0].to_u64(), buffer.slice(5, len + 1), len + 1))
+}
+
+priv fn read_u32(data: Vec<u8>, at: u64) -> u64 {
+    (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+}
+
+priv fn read_i32(data: Vec<u8>, at: u64) -> i64 {
+    let v: u64 = read_u32(data, at)
+    if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() }
+}
+
+priv fn read_cstr(data: Vec<u8>, at: u64) -> (str, u64) {
+    let end: u64 = at
+    while end < data.len() && data[end] != 0 { end += 1 }
+    (std.bytes.to_str(data.slice(at, end)) ?? "", end + 1)
+}
+
+pub struct ColumnDesc {
+    name: str,
+    type_oid: u64 = 0,
+}
+
+// RowDescription payload -> column names + type OIDs.
+pub fn parse_row_description(payload: Vec<u8>) -> Vec<ColumnDesc> {
+    let out: Vec<ColumnDesc> = []
+    if payload.len() < 2 { return out }
+    let count: u64 = (payload[0].to_u64() << 8) | payload[1].to_u64()
+    let at: u64 = 2
+    let i: u64 = 0
+    while i < count && at < payload.len() {
+        let named = read_cstr(payload, at)
+        at = named.1
+        if at + 18 > payload.len() { return out }
+        let oid: u64 = read_u32(payload, at + 6)
+        out.push(ColumnDesc { name: named.0.clone(), type_oid: oid })
+        at += 18
+        i += 1
+    }
+    out
+}
+
+priv fn typed_value(oid: u64, text: str) -> vena.DbValue {
+    match oid {
+        16 => .Bool(text == "t" || text == "true"),
+        20 => .Int(try { std.num.parse_i64(text)? } catch { _ => 0 }),
+        21 => .Int(try { std.num.parse_i64(text)? } catch { _ => 0 }),
+        23 => .Int(try { std.num.parse_i64(text)? } catch { _ => 0 }),
+        700 => .Real(try { std.num.parse_f64(text)? } catch { _ => 0.0 }),
+        701 => .Real(try { std.num.parse_f64(text)? } catch { _ => 0.0 }),
+        1700 => .Real(try { std.num.parse_f64(text)? } catch { _ => 0.0 }),
+        _ => .Text(text.clone()),
+    }
+}
+
+// DataRow payload + column descriptions -> vena.Row.
+pub fn parse_data_row(columns: Vec<ColumnDesc>, payload: Vec<u8>) -> vena.Row {
+    let row = vena.Row { fields: [] }
+    if payload.len() < 2 { return row }
+    let count: u64 = (payload[0].to_u64() << 8) | payload[1].to_u64()
+    let at: u64 = 2
+    let i: u64 = 0
+    while i < count && at + 4 <= payload.len() {
+        let len: i64 = read_i32(payload, at)
+        at += 4
+        let name: str = if i < columns.len() { columns[i].name.clone() } else { "col${i}" }
+        let oid: u64 = if i < columns.len() { columns[i].type_oid } else { 25 }
+        if len < 0 {
+            row.set(name, .Null)
+        } else {
+            let text: str = std.bytes.to_str(payload.slice(at, at + len.to_u64())) ?? ""
+            row.set(name, typed_value(oid, text))
+            at += len.to_u64()
+        }
+        i += 1
+    }
+    row
+}
+
+// ErrorResponse payload -> "severity code: message".
+pub fn parse_error(payload: Vec<u8>) -> str {
+    let at: u64 = 0
+    let severity: str = ""
+    let code: str = ""
+    let message: str = ""
+    while at < payload.len() && payload[at] != 0 {
+        let field: u8 = payload[at]
+        let value = read_cstr(payload, at + 1)
+        if field == 83 { severity = value.0.clone() }
+        if field == 67 { code = value.0.clone() }
+        if field == 77 { message = value.0.clone() }
+        at = value.1
+    }
+    "${severity} ${code}: ${message}"
+}
+
+// CommandComplete tag -> affected rows ("INSERT 0 1", "UPDATE 3", ...).
+pub fn parse_command_tag(payload: Vec<u8>) -> u64 {
+    let tag: str = read_cstr(payload, 0).0
+    let parts: Vec<str> = tag.trim().split(" ")
+    if parts.is_empty() { return 0 }
+    try { std.num.parse_u64(parts[parts.len() - 1])? } catch { _ => 0 }
+}
+
+// ---- MD5 (pure Blood; std has no MD5) ----
+
+priv fn md5_round(a: u32, b: u32, c: u32, d: u32, x: u32, s: u32, k: u32, f: u32) -> u32 {
+    let sum: u32 = a.wrapping_add(f).wrapping_add(x).wrapping_add(k)
+    b.wrapping_add((sum << s) | (sum >> (32 - s)))
+}
+
+pub fn md5_hex(data: Vec<u8>) -> str {
+    let msg: Vec<u8> = data.clone()
+    let bit_len: u64 = data.len() * 8
+    msg.push(128)
+    while msg.len() % 64 != 56 { msg.push(0) }
+    let i: u64 = 0
+    while i < 8 {
+        msg.push(((bit_len >> (i * 8)) & 255).to_u8())
+        i += 1
+    }
+    let a0: u32 = 1732584193
+    let b0: u32 = 4023233417
+    let c0: u32 = 2562383102
+    let d0: u32 = 271733878
+    let ks: Vec<u32> = [
+        3614090360, 3905402710, 606105819, 3250441966, 4118548399, 1200080426, 2821735955, 4249261313,
+        1770035416, 2336552879, 4294925233, 2304563134, 1804603682, 4254626195, 2792965006, 1236535329,
+        4129170786, 3225465664, 643717713, 3921069994, 3593408605, 38016083, 3634488961, 3889429448,
+        568446438, 3275163606, 4107603335, 1163531501, 2850285829, 4243563512, 1735328473, 2368359562,
+        4294588738, 2272392833, 1839030562, 4259657740, 2763975236, 1272893353, 4139469664, 3200236656,
+        681279174, 3936430074, 3572445317, 76029189, 3654602809, 3873151461, 530742520, 3299628645,
+        4096336452, 1126891415, 2878612391, 4237533241, 1700485571, 2399980690, 4293915773, 2240044497,
+        1873313359, 4264355552, 2734768916, 1309151649, 4149444226, 3174756917, 718787259, 3951481745,
+    ]
+    let ss: Vec<u32> = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ]
+    let chunk_at: u64 = 0
+    while chunk_at < msg.len() {
+        let words: Vec<u32> = []
+        let w: u64 = 0
+        while w < 16 {
+            let at: u64 = chunk_at + w * 4
+            words.push(msg[at].to_u32() | (msg[at + 1].to_u32() << 8) | (msg[at + 2].to_u32() << 16) | (msg[at + 3].to_u32() << 24))
+            w += 1
+        }
+        let a: u32 = a0
+        let b: u32 = b0
+        let c: u32 = c0
+        let d: u32 = d0
+        let step: u64 = 0
+        while step < 64 {
+            let f: u32 = 0
+            let g: u64 = 0
+            if step < 16 {
+                f = (b & c) | ((~b) & d)
+                g = step
+            } else if step < 32 {
+                f = (d & b) | ((~d) & c)
+                g = (5 * step + 1) % 16
+            } else if step < 48 {
+                f = b ^ c ^ d
+                g = (3 * step + 5) % 16
+            } else {
+                f = c ^ (b | (~d))
+                g = (7 * step) % 16
+            }
+            let next: u32 = md5_round(a, b, c, d, words[g], ss[step], ks[step], f)
+            a = d
+            d = c
+            c = b
+            b = next
+            step += 1
+        }
+        a0 = a0.wrapping_add(a)
+        b0 = b0.wrapping_add(b)
+        c0 = c0.wrapping_add(c)
+        d0 = d0.wrapping_add(d)
+        chunk_at += 64
+    }
+    let digest: Vec<u8> = []
+    for word in [a0, b0, c0, d0] {
+        let j: u64 = 0
+        while j < 4 {
+            digest.push(((word >> (j * 8).to_u32()) & 255).to_u8())
+            j += 1
+        }
+    }
+    std.enc.hex_str(digest)
+}
+
+// Postgres MD5 password response: "md5" + md5(md5(password+user) + salt).
+pub fn md5_password(password: str, user: str, salt: Vec<u8>) -> str {
+    let inner: str = md5_hex(std.bytes.of_str("${password}${user}"))
+    let outer: Vec<u8> = std.bytes.of_str(inner)
+    for b in salt { outer.push(b) }
+    "md5${md5_hex(outer)}"
+}
+
+// ---- SCRAM-SHA-256 (RFC 5802/7677, std.crypto SHA-256 + HMAC) ----
+
+priv fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(data)
+    let out: Vec<u8> = []
+    for b in mac.finish() { out.push(b) }
+    out
+}
+
+priv fn sha256(data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.crypto.sha256(data) { out.push(b) }
+    out
+}
+
+priv fn xor_bytes(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        out.push(a[i] ^ b[i])
+        i += 1
+    }
+    out
+}
+
+pub fn scram_salted_password(password: str, salt: Vec<u8>, iterations: u64) -> Vec<u8> {
+    let key: Vec<u8> = std.bytes.of_str(password)
+    let first: Vec<u8> = salt.clone()
+    push_u32(mut first, 1)
+    let u: Vec<u8> = hmac_sha256(key, first)
+    let out: Vec<u8> = u.clone()
+    let i: u64 = 1
+    while i < iterations {
+        u = hmac_sha256(key, u)
+        let j: u64 = 0
+        while j < out.len() {
+            out[j] = out[j] ^ u[j]
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub struct ScramState {
+    client_nonce: str = "",
+    client_first_bare: str = "",
+    server_signature: str = "",
+}
+
+// client-first message (gs2 header "n,," + bare part).
+pub fn scram_client_first(mut state: ScramState, user: str) -> str {
+    state.client_first_bare = "n=${user},r=${state.client_nonce}"
+    "n,,${state.client_first_bare}"
+}
+
+// server-first -> client-final with proof; records expected server signature.
+pub fn scram_client_final(mut state: ScramState, password: str, server_first: str) -> str {
+    let server_nonce: str = ""
+    let salt_b64: str = ""
+    let iterations: u64 = 4096
+    for part in server_first.split(",") {
+        if part.starts_with("r=") { server_nonce = part[2..part.len()].clone() }
+        if part.starts_with("s=") { salt_b64 = part[2..part.len()].clone() }
+        if part.starts_with("i=") {
+            iterations = try { std.num.parse_u64(part[2..part.len()])? } catch { _ => 4096 }
+        }
+    }
+    let salt: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(salt_b64), .Standard)? } catch { _ => [] }
+    let salted: Vec<u8> = scram_salted_password(password, salt, iterations)
+    let client_key: Vec<u8> = hmac_sha256(salted, std.bytes.of_str("Client Key"))
+    let stored_key: Vec<u8> = sha256(client_key)
+    let without_proof: str = "c=biws,r=${server_nonce}"
+    let auth_message: str = "${state.client_first_bare},${server_first},${without_proof}"
+    let client_signature: Vec<u8> = hmac_sha256(stored_key, std.bytes.of_str(auth_message))
+    let proof: Vec<u8> = xor_bytes(client_key, client_signature)
+    let server_key: Vec<u8> = hmac_sha256(salted, std.bytes.of_str("Server Key"))
+    state.server_signature = std.enc.base64_str(hmac_sha256(server_key, std.bytes.of_str(auth_message)), .Standard)
+    "${without_proof},p=${std.enc.base64_str(proof, .Standard)}"
+}
+
+pub fn scram_verify_server(state: ScramState, server_final: str) -> bool {
+    server_final == "v=${state.server_signature}"
+}
+
+// ---- connection ----
+
+priv fn parse_ipv4(host: str) -> u32 {
+    if host == "localhost" { return 2130706433 }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4 { return 2130706433 }
+    let out: u64 = 0
+    for part in parts {
+        let n: u64 = try { std.num.parse_u64(part)? } catch { _ => 0 }
+        out = (out << 8) | (n & 255)
+    }
+    out.to_u32()
+}
+
+priv fn send_bytes(conn: Conn, bytes: Vec<u8>) -> bool needs { std.os.Libc } {
+    try { std.os.write_all(conn.fd, bytes)?; true } catch { _ => false }
+}
+
+priv fn read_message(mut conn: Conn) -> Option<(u64, Vec<u8>)> needs { std.sys.Net } {
+    while true {
+        match decode_message(conn.buffer) {
+            .Some(decoded) => {
+                conn.buffer = conn.buffer.slice(decoded.2, conn.buffer.len())
+                return .Some((decoded.0, decoded.1.clone()))
+            }
+            .None => {
+                let chunk = std.bytes.Bytes.with_capacity(16384)
+                let n: u64 = try { std.sys.Net.recv(conn.fd, mut chunk)? } catch { _ => 0 }
+                if n == 0 { return .None }
+                for b in chunk.into_vec() { conn.buffer.push(b) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn nonce_b64(seed: str) -> str {
+    let digest: Vec<u8> = []
+    for b in std.hash.blake3(std.bytes.of_str(seed)) { digest.push(b) }
+    std.enc.base64_str(digest.slice(0, 18), .Standard)
+}
+
+pub fn connect(config: Config) -> Option<Conn> needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let fd = try { std.os.tcp_connect(parse_ipv4(config.host), config.port.to_u16(), .None)? } catch { _ => return .None }
+    let conn = Conn { fd, buffer: [], error: "", backend_pid: 0 }
+    if !send_bytes(conn, encode_startup(config.user, config.database)) {
+        close_fd(move conn)
+        return .None
+    }
+    let timer = std.time.Timer.start()
+    let nonce_seed: str = "${config.user}:${config.database}:${timer.elapsed_ns()}"
+    let scram = ScramState {
+        client_nonce: nonce_b64(nonce_seed),
+        client_first_bare: "",
+        server_signature: "",
+    }
+    while true {
+        let message = read_message(mut conn)
+        match move message {
+            .None => {
+                close_fd(move conn)
+                return .None
+            }
+            .Some((kind, payload)) => {
+                if kind == 82 {
+                    let auth: u64 = if payload.len() >= 4 { read_u32(payload, 0) } else { 0 }
+                    if auth == 0 {
+                        continue
+                    } else if auth == 3 {
+                        let _ = send_bytes(conn, encode_password(config.password))
+                    } else if auth == 5 {
+                        let salt: Vec<u8> = payload.slice(4, 8)
+                        let _ = send_bytes(conn, encode_password(md5_password(config.password, config.user, salt)))
+                    } else if auth == 10 {
+                        let first: str = scram_client_first(mut scram, config.user)
+                        let _ = send_bytes(conn, encode_sasl_initial("SCRAM-SHA-256", first))
+                    } else if auth == 11 {
+                        let server_first: str = std.bytes.to_str(payload.slice(4, payload.len())) ?? ""
+                        let final: str = scram_client_final(mut scram, config.password, server_first)
+                        let _ = send_bytes(conn, encode_sasl_response(final))
+                    } else if auth == 12 {
+                        let server_final: str = std.bytes.to_str(payload.slice(4, payload.len())) ?? ""
+                        if !scram_verify_server(scram, server_final) {
+                            close_fd(move conn)
+                            return .None
+                        }
+                    } else {
+                        close_fd(move conn)
+                        return .None
+                    }
+                } else if kind == 75 {
+                    if payload.len() >= 4 { conn.backend_pid = read_i32(payload, 0) }
+                } else if kind == 69 {
+                    conn.error = parse_error(payload)
+                    close_fd(move conn)
+                    return .None
+                } else if kind == 90 {
+                    return .Some(move conn)
+                }
+            }
+        }
+    }
+    close_fd(move conn)
+    .None
+}
+
+priv fn close_fd(move conn: Conn) needs { std.os.Libc } {
+    let Conn { fd, .. } = move conn
+    std.os.close_quiet(move fd)
+}
+
+pub fn close(move conn: Conn) needs { std.os.Libc } {
+    let _ = send_bytes(conn, encode_terminate())
+    let Conn { fd, .. } = move conn
+    std.os.close_quiet(move fd)
+}
+
+pub struct QueryResult {
+    rows: Vec<vena.Row> = [],
+    affected: u64 = 0,
+    ok: bool = false,
+}
+
+priv fn collect(mut conn: Conn) -> QueryResult needs { std.sys.Net } {
+    let result = QueryResult { rows: [], affected: 0, ok: true }
+    let columns: Vec<ColumnDesc> = []
+    while true {
+        let message = read_message(mut conn)
+        match move message {
+            .None => {
+                result.ok = false
+                return result
+            }
+            .Some((kind, payload)) => {
+                if kind == 84 {
+                    columns = parse_row_description(payload)
+                } else if kind == 68 {
+                    result.rows.push(parse_data_row(columns, payload))
+                } else if kind == 67 {
+                    result.affected = parse_command_tag(payload)
+                } else if kind == 69 {
+                    conn.error = parse_error(payload)
+                    result.ok = false
+                } else if kind == 90 {
+                    return result
+                }
+            }
+        }
+    }
+    result
+}
+
+// Extended query with bound parameters ($1..$n in sql).
+pub fn query(mut conn: Conn, sql: str, params: Vec<vena.DbValue>) -> QueryResult needs { std.os.Libc, std.sys.Net } {
+    if !send_bytes(conn, encode_extended(sql, params)) {
+        return QueryResult { rows: [], affected: 0, ok: false }
+    }
+    collect(mut conn)
+}
+
+// Simple query: DDL and migrations (no parameters).
+pub fn exec_sql(mut conn: Conn, sql: str) -> bool needs { std.os.Libc, std.sys.Net } {
+    if !send_bytes(conn, encode_simple_query(sql)) { return false }
+    collect(mut conn).ok
+}
+
+pub fn migrate(mut conn: Conn, migrations: Vec<vena.Migration>) -> bool needs { std.os.Libc, std.sys.Net } {
+    let ok: bool = exec_sql(mut conn, "create table if not exists vena_migrations (name text primary key, applied_at text not null default '')")
+    for migration in migrations {
+        let applied: QueryResult = query(mut conn, "select name from vena_migrations where name = $1", [.Text(migration.name.clone())])
+        if applied.rows.is_empty() {
+            for sql in migration.up {
+                let pg_sql: str = sql.replace("integer primary key", "bigserial primary key")
+                if !exec_sql(mut conn, pg_sql) { ok = false }
+            }
+            let _ = query(mut conn, "insert into vena_migrations (name) values ($1)", [.Text(migration.name.clone())])
+        }
+    }
+    ok
+}
+
+priv fn dollar(n: u64) -> str {
+    let mark: str = "$"
+    mark.push("${n}")
+    mark
+}
+
+priv fn pg_placeholders(count: u64) -> str {
+    let marks: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+marks.push(dollar(i + 1))
+        i += 1
+    }
+    std.text.join(marks, ", ")
+}
+
+pub fn insert(mut conn: Conn, table: str, fields: Vec<(str, vena.DbValue)>) -> i64 needs { std.os.Libc, std.sys.Net } {
+    let names: Vec<str> = []
+    let params: Vec<vena.DbValue> = []
+    for pair in fields {
+        names.push(pair.0.clone())
+        params.push(pair.1.clone())
+    }
+    let sql: str = "insert into ${table} (${std.text.join(names, ", ")}) values (${pg_placeholders(params.len())}) returning id"
+    let result: QueryResult = query(mut conn, sql, params)
+    if result.rows.is_empty() { 0 } else { result.rows[0].int("id") }
+}
+
+pub fn find(mut conn: Conn, table: str, id: i64) -> Option<vena.Row> needs { std.os.Libc, std.sys.Net } {
+    let result: QueryResult = query(mut conn, "select * from ${table} where id = $1", [.Int(id)])
+    if result.rows.is_empty() { .None } else { .Some(result.rows[0].clone()) }
+}
+
+pub fn all(mut conn: Conn, table: str) -> Vec<vena.Row> needs { std.os.Libc, std.sys.Net } {
+    query(mut conn, "select * from ${table} order by id", []).rows
+}
+
+pub fn where_eq(mut conn: Conn, table: str, column: str, value: vena.DbValue) -> Vec<vena.Row> needs { std.os.Libc, std.sys.Net } {
+    query(mut conn, "select * from ${table} where ${column} = $1 order by id", [value.clone()]).rows
+}
+
+pub fn update(mut conn: Conn, table: str, id: i64, fields: Vec<(str, vena.DbValue)>) -> bool needs { std.os.Libc, std.sys.Net } {
+    let sets: Vec<str> = []
+    let params: Vec<vena.DbValue> = []
+    for pair in fields {
+        params.push(pair.1.clone())
+        sets.push("${pair.0} = ${dollar(params.len())}")
+    }
+    params.push(.Int(id))
+    let sql: str = "update ${table} set ${std.text.join(sets, ", ")} where id = ${dollar(params.len())}"
+    query(mut conn, sql, params).affected > 0
+}
+
+pub fn delete(mut conn: Conn, table: str, id: i64) -> bool needs { std.os.Libc, std.sys.Net } {
+    query(mut conn, "delete from ${table} where id = $1", [.Int(id)]).affected > 0
+}
+
+pub fn count(mut conn: Conn, table: str) -> u64 needs { std.os.Libc, std.sys.Net } {
+    let result: QueryResult = query(mut conn, "select count(*) as n from ${table}", [])
+    if result.rows.is_empty() { 0 } else { result.rows[0].int("n").to_u64() }
+}
+
+// DB actor worker: same DbRequest protocol as vena-sqlite, so handlers
+// keep ctx.sqlite_* calls unchanged. Owns the connection; fork from main
+// with std.sys.Host + std.os.Libc provided at the root.
+pub fn run_actor(requests: std.sync.Channel<vena.DbRequest>, move conn: Conn) needs { std.os.Libc, std.sys.Net } {
+    let running: bool = true
+    while running {
+        let received: Option<vena.DbRequest> = try { .Some(requests.recv()?) } catch { _ => .None }
+        match move received {
+            .None => running = false,
+            .Some(request) => {
+                let vena.DbRequest { op, table, id, fields, column, value, reply } = move request
+                let reply_value: vena.DbReply = match op {
+                    "insert" => vena.DbReply { id: insert(mut conn, table, fields), rows: [], ok: true, count: 0 },
+                    "find" => vena.DbReply { id, rows: match find(mut conn, table, id) { .Some(row) => [row], .None => [] }, ok: true, count: 0 },
+                    "all" => vena.DbReply { id: 0, rows: all(mut conn, table), ok: true, count: 0 },
+                    "where" => vena.DbReply { id: 0, rows: where_eq(mut conn, table, column, value), ok: true, count: 0 },
+                    "update" => vena.DbReply { id, rows: [], ok: update(mut conn, table, id, fields), count: 0 },
+                    "delete" => vena.DbReply { id, rows: [], ok: delete(mut conn, table, id), count: 0 },
+                    "count" => vena.DbReply { id: 0, rows: [], ok: true, count: count(mut conn, table) },
+                    _ => vena.DbReply { id: 0, rows: [], ok: false, count: 0 },
+                }
+                let _ = reply.send(move reply_value)
+                std.sync.Sink.release(move reply)
+            }
+        }
+    }
+    close(move conn)
+}

@@ -18,7 +18,7 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **32/32 green**
+> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **43/43 green**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
 > example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
@@ -1014,6 +1014,27 @@ Rails, Django, FastAPI, Phoenix, Nest) integrates over HTTP/JSON +
 OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
 [INTEROP.md](INTEROP.md).
 
+## Channels, LiveView, Postgres, and HTTPS
+
+- **Channels + presence** — `app.with_channels(vena.channels_open())`,
+  then `ctx.publish(topic, message)` from any handler broadcasts to
+  WebSocket subscribers; `ctx.presence(topic)` lists who is in.
+  Clients join with `join:<topic>` / `track:<topic>|<who>` frames or
+  `?topic=room:1&who=alice`. Verified live with two raw-socket
+  clients.
+- **LiveView** — `app.live("/live", render)` re-renders on the server
+  and pushes HTML patches over `/__vena/live` when state changes;
+  `data-vena-event` clicks round-trip to `app.live_events(...)`.
+  Client: `clients/js/live.js` (also inlined by the page).
+- **Postgres** — `vena-postgres` is a pure-Blood wire-protocol driver
+  (trust/cleartext/MD5/SCRAM-SHA-256, bound params) behind the same
+  DB actor protocol as SQLite: handlers do not change, only the
+  actor does. Verified live against PostgreSQL 16.
+- **HTTPS** — `vena-tls` serves the same app over TLS 1.3
+  (`tls.awslc`, ALPN http/1.1, keep-alive, static assets) from the
+  same binary. See `vena-tls/README.md` for cert requirements
+  (real leaf+chain; a lone self-signed cert is rejected).
+
 ## Architecture and design rules
 
 Vena's architecture was shaped by three facts about Blood 0.0.28,
@@ -1090,7 +1111,7 @@ LICENSE               MIT (SQLite amalgamation is public domain)
 ## Testing
 
 ```sh
-blood test              # whole workspace: 32 tests
+blood test              # whole workspace: 43 tests
 blood test vena         # core only
 blood test vena-http    # adapter: parsing, keep-alive rules, static guard
 blood test vena-sqlite  # driver CRUD, migrations, injection safety
@@ -1124,8 +1145,10 @@ PORT=3000 DB_PATH=/data/app.db ./dist/app
 
 That is the whole deployment story: one binary, environment variables
 for port and database path, static assets served by the app itself.
-Put it behind any reverse proxy for TLS termination (Blood's TLS is
-pre-alpha/unaudited upstream; Vena does not terminate TLS itself yet).
+For HTTPS in the binary itself, use `vena-tls` (TLS 1.3 via Blood's
+`tls.awslc`, verified live with a CA-checked curl) — or put any
+reverse proxy in front. Blood's TLS is pre-alpha/unaudited upstream,
+so a proxy remains the conservative production shape.
 The SQLite file (plus `-wal`/`-shm`) is your state — back it up like
 any database file. The example binary is ~2.0 MB including SQLite;
 apps without `vena-sqlite` are ~0.5 MB.
@@ -1146,7 +1169,8 @@ apps without `vena-sqlite` are ~0.5 MB.
   100 requests per keep-alive connection.
 - **Honest caveats**: Blood and its crypto are pre-alpha and unaudited;
   password hashing (argon2id) and session tokens should be treated as
-  experimental. TLS termination belongs in a reverse proxy for now.
+  experimental. `vena-tls` terminates TLS 1.3 in-process; a reverse
+  proxy remains the conservative production shape.
   Rate limiting, CSRF tokens, and session expiry/rotation are roadmap
   items — do not expose an admin surface publicly without your own
   auth middleware in front of it.
@@ -1177,24 +1201,29 @@ Known limits today:
 - Apps must live in this workspace until Vena is published as a
   git-tagged Blood package.
 - Killing `vena dev` does not yet kill its child app process.
-- SSE is batch-formatted; WebSocket handlers are request/reply per
-  message (no broadcast/presence yet).
-- One SQLite connection behind the actor; no reader pool yet.
+- SSE is batch-formatted. Channels/LiveView broadcast within one
+  process (no Redis/cluster fan-out yet); LiveView diffs are
+  whole-mount HTML patches, click events only.
+- One DB connection behind each actor (SQLite or Postgres); no
+  reader pool yet. Postgres: IPv4/localhost, no TLS to the database.
+- WebSocket-over-TLS is not wired yet (plain HTTP WS is).
 - No template language, no WASM islands, no image optimization yet.
 - Sessions have no expiry/rotation; no CSRF or rate-limit middleware
-  yet; no TLS termination in-process.
+  yet.
 
 Roadmap, roughly in order:
 
+Done since v0.1.0 planning: server-push channels (broadcast,
+presence, LiveView), Postgres driver behind the same actor protocol
+(SCRAM-SHA-256, verified live), and `vena-tls` HTTPS in the binary.
+
 1. Publish as a git-tagged package; standalone app scaffolds.
-2. Server-push channels: broadcast, presence, LiveView-style diffs.
-3. Codegen v2: per-method route exports, typed route params.
-4. WASM client islands (Astro-style partial hydration).
-5. Postgres driver behind the same actor protocol.
-6. Queue delays/retries/scheduler; session expiry/rotation; CSRF and
+2. Codegen v2: per-method route exports, typed route params.
+3. WASM client islands (Astro-style partial hydration).
+4. Queue delays/retries/scheduler; session expiry/rotation; CSRF and
    rate-limit middleware.
-7. Image optimization, template components, admin generator.
-8. HTTP/2 adapter; reader-pool DB actors.
+5. Image optimization, template components, admin generator.
+6. HTTP/2 adapter; reader-pool DB actors; cluster channel fan-out.
 
 ## Contributing
 
@@ -1226,10 +1255,10 @@ Sponsors get: a logo/name in this README and release notes, priority
 input on roadmap ordering, and the knowledge that a native, batteries-
 included Blood framework exists because they backed it early.
 
-Sponsor via [GitHub Sponsors](https://github.com/sponsors/prisma-ui),
+Sponsor via [GitHub Sponsors](https://github.com/sponsors/0xLulzSec),
 or open an issue titled "Sponsorship" to arrange something else. Companies evaluating Vena for production
-use are especially welcome to sponsor the Postgres driver, TLS, and
-security-audit work on the roadmap.
+use are especially welcome to sponsor the security-audit work and
+the roadmap above.
 
 <!-- Sponsors: your logo here. -->
 

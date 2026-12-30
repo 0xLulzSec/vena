@@ -1,0 +1,303 @@
+namespace vena_tls
+
+// HTTPS (TLS 1.3) server adapter for Vena, on Blood's official
+// tls + tls.io packages with the tls.awslc (AWS-LC) backend provided
+// by the application root. Same worker-pool shape as vena_http:
+// each worker builds its own App through vena.AppFactory and its own
+// tls.Server from the configured PEM identity (tls.Server is linear
+// and cannot cross threads).
+//
+// WARNING: Blood TLS is early pre-alpha and UNAUDITED upstream.
+// Do not use in production yet; see README/interop notes.
+
+pub struct TlsConfig {
+    port: u16 = 3443,
+    workers: u64 = 8,
+    // PEM contents, or paths to read them from (path wins when set).
+    cert_pem: str = "",
+    key_pem: str = "",
+    cert_path: str = "",
+    key_path: str = "",
+    // SNI names this identity answers for; first identity is also the
+    // fallback when SNI is absent.
+    server_names: Vec<str> = ["localhost"],
+    static_dir: str = "",
+    static_prefix: str = "/public/",
+    handshake_timeout_ms: u64 = 10000,
+}
+
+pub fn serve_tls(config: TlsConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } fails { std.os.Errno, std.sys.IoError, tls.Error, tls.ServerConfigError } {
+    let resolved = resolve_pem(config)?
+    // Fail fast on a bad identity before opening the listener.
+    let probe = open_identity(resolved)?
+    tls.Tls.close_server(move probe)
+    let listener = std.os.tcp_listen(0, resolved.port, 128)?
+    defer std.os.close_quiet(move listener)
+    let workers: u64 = if resolved.workers == 0 { 1 } else { resolved.workers }
+    let queue = std.sync.Channel.new<std.os.Fd>(workers * 16)
+    defer std.sync.Channel.close_drain(move queue, { move conn => std.os.close_quiet(move conn) })
+    std.sys.Stdio.eprintln("vena listening on https://0.0.0.0:${resolved.port} (${workers} workers, TLS 1.3)")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let i: u64 = 0
+        while i < workers {
+            tasks.push(fork {
+                worker_loop(queue, resolved.clone())
+            })
+            i += 1
+        }
+        while true {
+            let conn = try { std.os.accept(listener)? } catch { _ => continue }
+            match move queue.send(move conn) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => std.os.close_quiet(move item),
+                .Err(.Closed { item }) => std.os.close_quiet(move item),
+            }
+        }
+        for task in move tasks {
+            task.join_ok()
+        }
+    }
+}
+
+priv fn resolve_pem(config: TlsConfig) -> TlsConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = config.clone()
+    if !config.cert_path.is_empty() {
+        let bytes = std.sys.Fs.read(config.cert_path)?
+        out.cert_pem = std.bytes.to_str(bytes) ?? ""
+    }
+    if !config.key_path.is_empty() {
+        let bytes = std.sys.Fs.read(config.key_path)?
+        out.key_pem = std.bytes.to_str(bytes) ?? ""
+    }
+    out
+}
+
+priv fn open_identity(config: TlsConfig) -> tls.Server needs { tls.Tls } fails { tls.Error, tls.ServerConfigError } {
+    let identity = tls.ServerIdentity.from_pem(
+        std.bytes.of_str(config.cert_pem),
+        std.bytes.of_str(config.key_pem),
+        config.server_names.clone(),
+    )?
+    tls.Tls.open_server(tls.ServerConfig {
+        identities: [identity],
+        fallback: .Some(0),
+        alpn: ["http/1.1"],
+    })?
+}
+
+priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: TlsConfig) needs { vena.AppFactory, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    let app = vena.AppFactory.build()
+    let server_opt: Option<tls.Server> = try open_identity(config)
+    let server = match move server_opt {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("vena-tls: worker failed to open TLS identity")
+            app.close()
+            return
+        }
+    }
+    let running: bool = true
+    while running {
+        let received: Option<std.os.Fd> = try { .Some(queue.recv()?) } catch { _ => .None }
+        match move received {
+            .Some(conn) => handle_conn(app, server, config, move conn),
+            .None => running = false,
+        }
+    }
+    tls.Tls.close_server(move server)
+    app.close()
+}
+
+priv fn handle_conn(app: vena.App, server: tls.Server, config: TlsConfig, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    let nb: Result<u64, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(conn, true)?
+        Result.Ok(0)
+    } catch { err => Result.Err(err) }
+    if nb is .Err(_) {
+        std.sys.Net.close(move conn) ?? ()
+        return
+    }
+    // Seed is ignored by the AWS-LC backend (OS-seeded DRBG).
+    let hs_res: Result<tls.io.Handshake, tls.Error> = try tls.io.Handshake.server_manual(server, move conn, [0u8; 32])
+    let hs = match move hs_res {
+        .Ok(h) => h,
+        .Err(_) => return,
+    }
+    let stream = match handshake(hs, config.handshake_timeout_ms) {
+        .Some(s) => s,
+        .None => return,
+    }
+    serve_stream(app, config, move stream)
+}
+
+priv fn handshake(move hs: tls.io.Handshake, timeout_ms: u64) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let left: u64 = if timeout_ms == 0 { 10000 } else { timeout_ms }
+    loop (cur: tls.io.Handshake = hs, budget: u64 = left) {
+        let advanced: Result<tls.io.Drive, tls.Error> = try cur.advance()
+        match move advanced {
+            .Err(_) => return .None,
+            .Ok(.Open { stream }) => return .Some(stream),
+            .Ok(.Waiting { hs: waiting }) => {
+                if budget == 0 {
+                    waiting.close()
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(waiting, budget - 1)
+            }
+        }
+    }
+}
+
+priv fn serve_stream(app: vena.App, config: TlsConfig, move stream: tls.io.Stream) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    let buffer: str = ""
+    let served: u64 = 0
+    let idle: u64 = 0
+    loop (cur: tls.io.Stream = stream) {
+        if served >= 100 {
+            close_stream(move cur)
+            return
+        }
+        let split = vena_http.split_request(buffer)
+        if split is .Some(parts) {
+            buffer = parts.1.clone()
+            let req = parts.0.clone()
+            let close_after: bool = vena_http.wants_close(req)
+            let head_only: bool = req.method == .Head
+            let resp: vena.Response = dispatch(app, config, move req)
+            std.sys.Stdio.eprintln("${resp.status} ${resp.body_len()}b (tls)")
+            let written = write_response(move cur, resp, !close_after, head_only)
+            match move written {
+                .None => return,
+                .Some(next) => {
+                    served += 1
+                    idle = 0
+                    if close_after {
+                        close_stream(move next)
+                        return
+                    }
+                    continue(next)
+                }
+            }
+        }
+        if buffer.len() >= 1048576 {
+            close_stream(move cur)
+            return
+        }
+        let plain = std.bytes.Bytes.with_capacity(16384)
+        let (next, flow) = cur.read(mut plain)
+        match flow {
+            .Moved { .. } => {
+                buffer.push(plain.to_str() ?? "")
+                idle = 0
+                continue(next)
+            }
+            .Blocked => {
+                if idle >= 30000 {
+                    close_stream(move next)
+                    return
+                }
+                idle += 1
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next)
+            }
+            .Ended => {
+                close_stream(move next)
+                return
+            }
+            .Failed { .. } => {
+                next.close()
+                return
+            }
+        }
+    }
+}
+
+priv fn dispatch(app: vena.App, config: TlsConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs } {
+    if req.method == .Get || req.method == .Head {
+        let path = vena_http.static_path(config.static_dir, config.static_prefix, req.path)
+        if path is .Some(file) {
+            let bytes_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(file)
+            match move bytes_res {
+                .Ok(bytes) => {
+                    let resp = vena.Response.bytes(200, vena_http.content_type_for(file), bytes)
+                    return resp.with_header("cache-control", "public, max-age=3600")
+                }
+                .Err(_) => return vena.Response.error(404, "not found"),
+            }
+        }
+    }
+    if req.method == .Head {
+        req.method = .Get
+    }
+    app.handle(move req)
+}
+
+priv fn write_response(move stream: tls.io.Stream, resp: vena.Response, keep_alive: bool, head_only: bool) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let head: Vec<u8> = std.bytes.of_str(vena_http.render_head(resp, keep_alive))
+    let body: Vec<u8> = if head_only {
+        []
+    } else if resp.bytes.len() > 0 {
+        resp.bytes.clone()
+    } else {
+        std.bytes.of_str(resp.body)
+    }
+    let budget: u64 = 30000
+    loop (cur: tls.io.Stream = stream, left: u64 = budget) {
+        let (next, flow) = cur.write_pair(head, body)
+        match flow {
+            .Moved { .. } => {
+                // Drain any ciphertext still queued before continuing.
+                let flushed = flush_stream(move next)
+                return flushed
+            }
+            .Blocked => {
+                if left == 0 {
+                    next.close()
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1)
+            }
+            .Ended => {
+                close_stream(move next)
+                return .None
+            }
+            .Failed { .. } => {
+                next.close()
+                return .None
+            }
+        }
+    }
+}
+
+priv fn flush_stream(move stream: tls.io.Stream) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let budget: u64 = 30000
+    loop (cur: tls.io.Stream = stream, left: u64 = budget) {
+        if !cur.wants_write() { return .Some(cur) }
+        match cur.flush() {
+            .Done => return .Some(cur),
+            .Pending => {
+                if left == 0 {
+                    cur.close()
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(cur, left - 1)
+            }
+            .Failed { .. } => {
+                cur.close()
+                return .None
+            }
+        }
+    }
+}
+
+priv fn close_stream(move stream: tls.io.Stream) needs { std.sys.Net, tls.Tls } {
+    match move stream.shutdown_write() {
+        .Done => (),
+        .Failed { .. } => (),
+        .Pending { closing } => closing.close(),
+    }
+}

@@ -1,0 +1,8 @@
+namespace vena_tls
+
+test "tls config defaults" {
+    let c = TlsConfig {}
+    assert c.port == 3443
+    assert c.workers == 8
+    assert c.server_names.len() == 1
+}

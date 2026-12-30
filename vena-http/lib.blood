@@ -175,7 +175,7 @@ priv fn serve_static(config: ServeConfig, req: vena.Request) -> Option<vena.Resp
     .Some(resp.with_header("cache-control", "public, max-age=3600"))
 }
 
-pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let listener = std.os.tcp_listen(0, config.port, 128)?
     defer std.os.close_quiet(move listener)
     let workers: u64 = if config.workers == 0 { 1 } else { config.workers }
@@ -205,7 +205,7 @@ pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.
     }
 }
 
-priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: ServeConfig) needs { vena.AppFactory, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let app = vena.AppFactory.build()
     let running: bool = true
     while running {
@@ -219,7 +219,7 @@ priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: ServeConfig) nee
 }
 
 // Sequential single-app server, handy for tests and tiny tools.
-pub fn serve_app(app: vena.App, config: ServeConfig) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+pub fn serve_app(app: vena.App, config: ServeConfig) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let listener = std.os.tcp_listen(0, config.port, 128)?
     defer std.os.close_quiet(move listener)
     std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (sequential)")
@@ -229,7 +229,7 @@ pub fn serve_app(app: vena.App, config: ServeConfig) needs { std.os.Libc, std.sy
     }
 }
 
-priv fn handle_conn(app: vena.App, config: ServeConfig, move conn: std.os.Fd) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+priv fn handle_conn(app: vena.App, config: ServeConfig, move conn: std.os.Fd) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     defer std.os.close_quiet(move conn)
     let buffer: str = ""
     let served: u64 = 0
@@ -308,7 +308,21 @@ priv fn req_header(req: vena.Request, name: str) -> Option<str> {
     .None
 }
 
-priv fn handle_ws(app: vena.App, conn: std.os.Fd, req: vena.Request, leftover: str) needs { std.os.Libc, std.sys.Net, std.sys.Stdio } {
+priv fn ws_query(req: vena.Request, name: str) -> str {
+    for pair in req.query {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+// WebSocket session: a reader task feeds frames into a channel while
+// this loop also drains the connection's channel mailbox, so PubSub
+// broadcasts and LiveView patches reach idle sockets. Channel
+// commands (join/leave/track/publish) are handled by the core; other
+// text frames go to the app.ws handler. The reserved path
+// /__vena/live?path=/page is a LiveView session: it subscribes to
+// "live:<path>", re-renders on publish/event, and pushes patches.
+priv fn handle_ws(app: vena.App, conn: std.os.Fd, req: vena.Request, leftover: str) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
     let key: str = req_header(req, "sec-websocket-key") ?? ""
     if key.is_empty() {
         let resp = vena.Response.error(400, "missing sec-websocket-key")
@@ -319,43 +333,143 @@ priv fn handle_ws(app: vena.App, conn: std.os.Fd, req: vena.Request, leftover: s
     let head: str = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n"
     let _ = try { std.os.write_all(conn, std.bytes.of_str(head))? } catch { _ => return }
     std.sys.Stdio.eprintln("101 websocket ${req.path}")
-    let buffer: Vec<u8> = std.bytes.of_str(leftover)
-    let open: bool = true
-    while open {
-        let decoded = vena.ws_decode_frame(buffer)
-        if decoded is .None {
-            let chunk = std.bytes.Bytes.with_capacity(16384)
-            let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
-            if n == 0 { return }
-            for byte in chunk.into_vec() {
-                buffer.push(byte)
-            }
-            continue
+    let live_path: str = if req.path == "/__vena/live" { ws_query(req, "path") } else { "" }
+    let sub_id: u64 = app.ws_subscribe()
+    let channels = app.channels_handle()
+    let last_html: str = ""
+    if !live_path.is_empty() {
+        let live_req = vena.Request.new(.Get, live_path)
+        last_html = app.live_render(move live_req) ?? ""
+        let _joined = app.ws_command(sub_id, "join:live:${live_path}")
+    }
+    let topic: str = ws_query(req, "topic")
+    if !topic.is_empty() {
+        let who: str = ws_query(req, "who")
+        if who.is_empty() {
+            let _joined = app.ws_command(sub_id, "join:${topic}")
+        } else {
+            let _tracked = app.ws_command(sub_id, "track:${topic}|${who}")
         }
-        let frame = decoded ?? return
-        let rest: Vec<u8> = []
-        let i: u64 = frame.2
-        while i < buffer.len() {
-            rest.push(buffer[i])
-            i += 1
-        }
-        buffer = rest
-        match frame.0 {
-            1 => {
-                let message: str = std.bytes.to_str(frame.1) ?? ""
-                let reply: str = app.ws_reply(move req.clone(), message) ?? ""
-                if !reply.is_empty() {
-                    let _ = try { std.os.write_all(conn, vena.ws_encode_text(reply))? } catch { _ => return }
+    }
+    let inbox = std.sync.Channel.new<Vec<u8>>(64)
+    let sink = inbox.sink()
+    scope {
+        let token = std.tasks.scope_token()
+        let reader = fork {
+            let sink = std.sync.Sink.share(sink)
+            let reading: bool = true
+            while reading {
+                let chunk = std.bytes.Bytes.with_capacity(16384)
+                let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
+                if n == 0 {
+                    let _closed = sink.try_send([])
+                    reading = false
+                } else {
+                    match move sink.try_send(chunk.into_vec()) {
+                        .Ok(_) => (),
+                        .Err(_) => reading = false,
+                    }
                 }
             }
-            8 => {
-                let _ = try { std.os.write_all(conn, vena.ws_encode_frame(8, []))? } catch { _ => () }
-                open = false
-            }
-            9 => {
-                let _ = try { std.os.write_all(conn, vena.ws_encode_frame(10, frame.1))? } catch { _ => return }
-            }
-            _ => (),
+            std.sync.Sink.release(move sink)
         }
+        let buffer: Vec<u8> = std.bytes.of_str(leftover)
+        let open: bool = true
+        while open {
+            // Broadcasts / presence / live triggers waiting in the mailbox.
+            if sub_id != 0 {
+                for envelope in app.ws_drain(sub_id) {
+                    if !live_path.is_empty() && (try { envelope.find("\"topic\":\"live:${live_path}\"")? } catch { _ => envelope.len() }) < envelope.len() {
+                        let live_req = vena.Request.new(.Get, live_path)
+                        let html: str = app.live_render(move live_req) ?? last_html.clone()
+                        let patch = vena.live_patch(last_html, html)
+                        last_html = html.clone()
+                        if patch is .Some(frame) {
+                            let _ = try { std.os.write_all(conn, vena.ws_encode_text(frame))? } catch { _ => open = false }
+                        }
+                    } else {
+                        let _ = try { std.os.write_all(conn, vena.ws_encode_text(envelope))? } catch { _ => open = false }
+                    }
+                }
+            }
+            if !open { break }
+            match move inbox.try_recv() {
+                .Ok(chunk) => {
+                    if chunk.is_empty() {
+                        open = false
+                    } else {
+                        for byte in chunk {
+                            buffer.push(byte)
+                        }
+                        let framing: bool = true
+                        while framing && open {
+                            let decoded = vena.ws_decode_frame(buffer)
+                            if decoded is .None {
+                                framing = false
+                            } else {
+                                let frame = decoded ?? (8, [], 0)
+                                let rest: Vec<u8> = []
+                                let i: u64 = frame.2
+                                while i < buffer.len() {
+                                    rest.push(buffer[i])
+                                    i += 1
+                                }
+                                buffer = rest
+                                match frame.0 {
+                                    1 => {
+                                        let message: str = std.bytes.to_str(frame.1) ?? ""
+                                        if !live_path.is_empty() && message.starts_with("event:") {
+                                            let live_req = vena.Request.new(.Get, live_path)
+                                            let _handled: bool = app.live_event(move live_req.clone(), message[6..message.len()].clone())
+                                            let html: str = app.live_render(move live_req) ?? last_html.clone()
+                                            let patch = vena.live_patch(last_html, html)
+                                            last_html = html.clone()
+                                            if patch is .Some(frame_text) {
+                                                let _ = try { std.os.write_all(conn, vena.ws_encode_text(frame_text))? } catch { _ => open = false }
+                                            }
+                                        } else {
+                                            let command = app.ws_command(sub_id, message)
+                                            if command is .Some(reply) {
+                                                if !reply.is_empty() {
+                                                    let _ = try { std.os.write_all(conn, vena.ws_encode_text(reply))? } catch { _ => open = false }
+                                                }
+                                            } else {
+                                                let reply: str = app.ws_reply(move req.clone(), message) ?? ""
+                                                if !reply.is_empty() {
+                                                    let _ = try { std.os.write_all(conn, vena.ws_encode_text(reply))? } catch { _ => open = false }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    8 => {
+                                        let _ = try { std.os.write_all(conn, vena.ws_encode_frame(8, []))? } catch { _ => () }
+                                        open = false
+                                    }
+                                    9 => {
+                                        let _ = try { std.os.write_all(conn, vena.ws_encode_frame(10, frame.1))? } catch { _ => open = false }
+                                    }
+                                    _ => (),
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(.Empty) => std.time.sleep(std.time.Duration { ns: 10000000 }),
+                .Err(.Closed) => open = false,
+            }
+        }
+        token.cancel()
+        reader.join_ok()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.close_drain(move inbox, { move _chunk => () })
+    }
+    match move channels {
+        .Some(store) => {
+            if sub_id != 0 {
+                vena.channels_unsubscribe(store, sub_id)
+            }
+            std.sync.Shared.release_mutex(move store)
+        }
+        .None => (),
     }
 }

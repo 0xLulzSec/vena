@@ -1,0 +1,83 @@
+namespace vena_postgres
+
+test "md5 vectors" {
+    assert md5_hex(std.bytes.of_str("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+    assert md5_hex([]) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert md5_hex(std.bytes.of_str("The quick brown fox jumps over the lazy dog")) == "9e107d9d372bb6826bd81d3542a419d6"
+}
+
+test "startup and extended encoding" {
+    let startup: Vec<u8> = encode_startup("vena", "app")
+    assert startup.len() > 20
+    assert startup[4] == 0 && startup[5] == 3
+    let ext: Vec<u8> = encode_extended("select * from notes where id = $1", [.Int(7)])
+    assert ext[0] == 80
+    let decoded = decode_message(ext)
+    assert decoded is .Some(_)
+    let partial = decode_message(ext.slice(0, 3))
+    assert partial is .None
+}
+
+test "row description and data row parse" {
+    // Hand-built RowDescription: 2 columns id int8(20), title text(25)
+    let desc: Vec<u8> = [0, 2]
+    for name in ["id", "title"] {
+        for b in std.bytes.of_str(name) { desc.push(b) }
+        desc.push(0)
+        let oid: u64 = if name == "id" { 20 } else { 25 }
+        let filler: Vec<u8> = [0, 0, 0, 0, 0, 0]
+        for b in filler { desc.push(b) }
+        desc.push(((oid >> 24) & 255).to_u8())
+        desc.push(((oid >> 16) & 255).to_u8())
+        desc.push(((oid >> 8) & 255).to_u8())
+        desc.push((oid & 255).to_u8())
+        let rest: Vec<u8> = [0, 8, 255, 255, 255, 255, 0, 0]
+        for b in rest { desc.push(b) }
+    }
+    let columns: Vec<ColumnDesc> = parse_row_description(desc)
+    assert columns.len() == 2
+    assert columns[0].name == "id" && columns[0].type_oid == 20
+    assert columns[1].name == "title" && columns[1].type_oid == 25
+    let data: Vec<u8> = [0, 2, 0, 0, 0, 2]
+    for b in std.bytes.of_str("42") { data.push(b) }
+    data.push(0)
+    data.push(0)
+    data.push(0)
+    data.push(5)
+    for b in std.bytes.of_str("hello") { data.push(b) }
+    let row = parse_data_row(columns, data)
+    assert row.int("id") == 42
+    assert row.text("title") == "hello"
+}
+
+test "error and command tag parse" {
+    let payload: Vec<u8> = []
+    payload.push(83)
+    for b in std.bytes.of_str("ERROR") { payload.push(b) }
+    payload.push(0)
+    payload.push(67)
+    for b in std.bytes.of_str("42P01") { payload.push(b) }
+    payload.push(0)
+    payload.push(77)
+    for b in std.bytes.of_str("relation missing") { payload.push(b) }
+    payload.push(0)
+    payload.push(0)
+    assert parse_error(payload) == "ERROR 42P01: relation missing"
+    assert parse_command_tag(std.bytes.of_str("INSERT 0 1")) == 1
+    assert parse_command_tag(std.bytes.of_str("UPDATE 3")) == 3
+    assert parse_command_tag(std.bytes.of_str("SELECT 2")) == 2
+}
+
+test "scram rfc7677 vector" {
+    let state = ScramState {
+        client_nonce: "rOprNGfwEbeRWgbNEkqO",
+        client_first_bare: "",
+        server_signature: "",
+    }
+    let first: str = scram_client_first(mut state, "user")
+    assert first == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first: str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let final: str = scram_client_final(mut state, "pencil", server_first)
+    assert final == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    assert scram_verify_server(state, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+}

@@ -1,0 +1,376 @@
+namespace vena
+
+// Channels, Phoenix style: topic-based PubSub broadcast, Presence, and
+// LiveView-style server re-rendering with HTML patches over WebSocket.
+//
+// One ChannelStore is shared by every worker (Shared<Mutex<...>>, the
+// same pattern as db/sessions/queue). Each WebSocket connection
+// registers a subscriber with its own inbox; publish() appends an
+// envelope to every subscriber of the topic, and the server adapter
+// drains inboxes to the sockets. Handlers publish through Context, so
+// an HTTP POST can broadcast to every connected browser.
+//
+// Wire protocol (text frames):
+//   client -> server:  join:<topic> | leave:<topic>
+//                      track:<topic>|<who> | publish:<topic>|<message>
+//                      event:<name>:<value>          (LiveView)
+//   server -> client:  {"type":"broadcast","topic":..,"data":..}
+//                      {"type":"presence","topic":..,"users":[..]}
+//                      {"type":"patch","id":"vena-live","html":..}
+//                      {"type":"joined","topic":..} / {"type":"left",..}
+
+pub struct Subscriber {
+    id: u64,
+    topics: Vec<str> = [],
+    presence: Vec<(str, str)> = [],
+    inbox: Vec<str> = [],
+}
+
+pub struct ChannelStore {
+    next_id: u64 = 1,
+    subs: Vec<Subscriber> = [],
+}
+
+pub fn channels_open() -> std.sync.Shared<std.sync.Mutex<ChannelStore>> {
+    std.sync.Shared.new_mutex(ChannelStore { next_id: 1, subs: [] })
+}
+
+priv fn envelope(kind: str, topic: str, data: str) -> str {
+    "{\"type\":${std.json.encode<str>(kind)},\"topic\":${std.json.encode<str>(topic)},\"data\":${std.json.encode<str>(data)}}"
+}
+
+priv fn presence_envelope(topic: str, users: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for user in users {
+        parts.push(std.json.encode<str>(user))
+    }
+    "{\"type\":\"presence\",\"topic\":${std.json.encode<str>(topic)},\"users\":[${std.text.join(parts, ",")}]}"
+}
+
+priv fn presence_users(store: ChannelStore, topic: str) -> Vec<str> {
+    let users: Vec<str> = []
+    for sub in store.subs {
+        for pair in sub.presence {
+            if pair.0 == topic {
+                let seen: bool = false
+                for user in users {
+                    if user == pair.1 { seen = true }
+                }
+                if !seen { users.push(pair.1.clone()) }
+            }
+        }
+    }
+    users
+}
+
+priv fn deliver(mut store: ChannelStore, topic: str, message: str) -> u64 {
+    let delivered: u64 = 0
+    let i: u64 = 0
+    while i < store.subs.len() {
+        let wanted: bool = false
+        for joined in store.subs[i].topics {
+            if joined == topic { wanted = true }
+        }
+        if wanted {
+            store.subs[i].inbox.push(message.clone())
+            delivered += 1
+        }
+        i += 1
+    }
+    delivered
+}
+
+priv fn broadcast_presence(mut store: ChannelStore, topic: str) {
+    let users: Vec<str> = presence_users(store, topic)
+    let _sent: u64 = deliver(mut store, topic, presence_envelope(topic, users))
+}
+
+// Register one connection. Returns its subscriber id (0 is never used).
+pub fn channels_subscribe(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) -> u64 {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let id: u64 = store.next_id
+        store.next_id += 1
+        store.subs.push(Subscriber { id, topics: [], presence: [], inbox: [] })
+        id
+    })
+}
+
+pub fn channels_join(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, id: u64, topic: str) -> bool {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let i: u64 = 0
+        while i < store.subs.len() {
+            if store.subs[i].id == id {
+                let already: bool = false
+                for joined in store.subs[i].topics {
+                    if joined == topic { already = true }
+                }
+                if !already { store.subs[i].topics.push(topic.clone()) }
+                return true
+            }
+            i += 1
+        }
+        false
+    })
+}
+
+pub fn channels_leave(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, id: u64, topic: str) {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let i: u64 = 0
+        while i < store.subs.len() {
+            if store.subs[i].id == id {
+                let topics: Vec<str> = []
+                for joined in store.subs[i].topics {
+                    if joined != topic { topics.push(joined.clone()) }
+                }
+                store.subs[i].topics = topics
+                let kept: Vec<(str, str)> = []
+                for pair in store.subs[i].presence {
+                    if pair.0 != topic { kept.push((pair.0.clone(), pair.1.clone())) }
+                }
+                store.subs[i].presence = kept
+            }
+            i += 1
+        }
+        broadcast_presence(mut store, topic)
+    })
+}
+
+// Presence: announce who this connection is on a topic (joining it too).
+pub fn channels_track(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, id: u64, topic: str, who: str) {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let i: u64 = 0
+        while i < store.subs.len() {
+            if store.subs[i].id == id {
+                let joined: bool = false
+                for existing in store.subs[i].topics {
+                    if existing == topic { joined = true }
+                }
+                if !joined { store.subs[i].topics.push(topic.clone()) }
+                let kept: Vec<(str, str)> = []
+                for pair in store.subs[i].presence {
+                    if pair.0 != topic { kept.push((pair.0.clone(), pair.1.clone())) }
+                }
+                kept.push((topic.clone(), who.clone()))
+                store.subs[i].presence = kept
+            }
+            i += 1
+        }
+        broadcast_presence(mut store, topic)
+    })
+}
+
+pub fn channels_presence(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, topic: str) -> Vec<str> {
+    std.sync.Shared.with_mutex(channels, { mut store => presence_users(store, topic) })
+}
+
+// Publish to every subscriber of a topic. Returns how many inboxes got it.
+pub fn channels_publish(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, topic: str, message: str) -> u64 {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        deliver(mut store, topic, envelope("broadcast", topic, message))
+    })
+}
+
+// Take everything waiting for one connection (adapter -> socket).
+pub fn channels_drain(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, id: u64) -> Vec<str> {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let i: u64 = 0
+        while i < store.subs.len() {
+            if store.subs[i].id == id {
+                let inbox: Vec<str> = store.subs[i].inbox.clone()
+                store.subs[i].inbox = []
+                return inbox
+            }
+            i += 1
+        }
+        []
+    })
+}
+
+// Connection closed: drop it and tell its topics who left.
+pub fn channels_unsubscribe(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, id: u64) {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let gone_topics: Vec<str> = []
+        let kept: Vec<Subscriber> = []
+        for sub in store.subs {
+            if sub.id == id {
+                for pair in sub.presence {
+                    let seen: bool = false
+                    for topic in gone_topics {
+                        if topic == pair.0 { seen = true }
+                    }
+                    if !seen { gone_topics.push(pair.0.clone()) }
+                }
+            } else {
+                kept.push(sub.clone())
+            }
+        }
+        store.subs = kept
+        for topic in gone_topics {
+            broadcast_presence(mut store, topic)
+        }
+    })
+}
+
+// --- Context helpers: handlers publish without holding the store ---
+
+pub fn Context.publish(c: Context, topic: str, message: str) -> u64 {
+    match c.channels {
+        .Some(channels) => channels_publish(channels, topic, message),
+        .None => 0,
+    }
+}
+
+pub fn Context.presence(c: Context, topic: str) -> Vec<str> {
+    match c.channels {
+        .Some(channels) => channels_presence(channels, topic),
+        .None => [],
+    }
+}
+
+// --- LiveView ---
+
+// A live page re-renders on the server; the adapter diffs the HTML and
+// pushes a patch frame when it changed. Events come from the browser
+// (data-vena-event attributes, see clients/js/live.js); publishing to
+// the topic "live:<path>" also triggers a re-render, so any handler
+// can refresh every open page with ctx.publish("live:/notes", "").
+pub struct LiveRoute {
+    pattern: str,
+    render: fn(Context) -> str,
+    on_event: fn(Context, str) -> bool,
+}
+
+priv fn live_no_event(ctx: Context, event: str) -> bool { false }
+
+pub fn App.live(mut app: App, pattern: str, render: fn(Context) -> str) {
+    app.live_routes.push(LiveRoute { pattern: pattern.clone(), render, on_event: live_no_event })
+}
+
+pub fn App.live_events(mut app: App, pattern: str, render: fn(Context) -> str, on_event: fn(Context, str) -> bool) {
+    app.live_routes.push(LiveRoute { pattern: pattern.clone(), render, on_event })
+}
+
+priv fn live_route_for(app: App, path: str) -> Option<(LiveRoute, Vec<(str, str)>)> {
+    let i: u64 = 0
+    while i < app.live_routes.len() {
+        let route = app.live_routes[i].clone()
+        let params = match_pattern(route.pattern, path)
+        if params is .Some(found) {
+            return .Some((route, found.clone()))
+        }
+        i += 1
+    }
+    .None
+}
+
+// Render a live page's inner HTML, or .None when no live route matches.
+pub fn App.live_render(app: App, move request: Request) -> Option<str> {
+    let found = live_route_for(app, request.path) ?? return .None
+    let ctx = make_ctx(app, move request, found.1.clone())
+    let render: fn(Context) -> str = found.0.render
+    let html: str = render(ctx).clone()
+    close_ctx(move ctx)
+    .Some(html)
+}
+
+// Deliver a browser event ("name:value") to the live page's handler.
+pub fn App.live_event(app: App, move request: Request, event: str) -> bool {
+    let found = live_route_for(app, request.path) ?? return false
+    let ctx = make_ctx(app, move request, found.1.clone())
+    let on_event: fn(Context, str) -> bool = found.0.on_event
+    let handled: bool = on_event(ctx, event)
+    close_ctx(move ctx)
+    handled
+}
+
+// The patch frame for a changed render; .None when nothing changed.
+pub fn live_patch(old_html: str, new_html: str) -> Option<str> {
+    if old_html == new_html { return .None }
+    .Some("{\"type\":\"patch\",\"id\":\"vena-live\",\"html\":${std.json.encode<str>(new_html)}}")
+}
+
+// Full HTML page for a live route: mount point + inline client that
+// opens the LiveView socket and applies patches. The same client is
+// published standalone as clients/js/live.js.
+pub fn live_page_html(path: str, inner: str) -> str {
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Vena Live</title></head><body><div id=\"vena-live\" data-live-path=\"${esc(path)}\">${inner}</div><script>${live_client_js()}</script></body></html>"
+}
+
+pub fn live_client_js() -> str {
+    "(()=>{const el=document.getElementById('vena-live');if(!el)return;const path=el.dataset.livePath;const proto=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(proto+'://'+location.host+'/__vena/live?path='+encodeURIComponent(path));ws.onmessage=(e)=>{try{const m=JSON.parse(e.data);if(m.type==='patch'){const t=document.getElementById(m.id);if(t)t.innerHTML=m.html;}}catch(_){}};document.addEventListener('click',(e)=>{const b=e.target.closest('[data-vena-event]');if(b&&ws.readyState===1)ws.send('event:'+b.dataset.venaEvent+':'+(b.dataset.venaValue||''));});window.venaLive={send:(name,value)=>ws.send('event:'+name+':'+(value||'')),socket:ws};})();"
+
+}
+
+// --- Adapter-facing session API (one subscriber per WS connection) ---
+
+pub fn App.has_channels(app: App) -> bool {
+    app.channels is .Some(_)
+}
+
+pub fn App.ws_subscribe(app: App) -> u64 {
+    match app.channels {
+        .Some(channels) => channels_subscribe(channels),
+        .None => 0,
+    }
+}
+
+pub fn App.ws_drain(app: App, id: u64) -> Vec<str> {
+    match app.channels {
+        .Some(channels) => channels_drain(channels, id),
+        .None => [],
+    }
+}
+
+pub fn App.ws_unsubscribe(app: App, id: u64) {
+    match app.channels {
+        .Some(channels) => channels_unsubscribe(channels, id),
+        .None => (),
+    }
+}
+
+priv fn split2(text: str) -> (str, str) {
+    let at = try { text.find("|")? } catch { _ => text.len() }
+    if at >= text.len() { return (text.clone(), "") }
+    (text[0..at].clone(), text[at + 1..text.len()].clone())
+}
+
+// Handle a channel command frame. .Some(reply) when the frame was a
+// command, .None when it should fall through to the app.ws handler.
+pub fn App.ws_command(app: App, id: u64, message: str) -> Option<str> {
+    let channels = match app.channels {
+        .Some(handle) => handle.share(),
+        .None => return .None,
+    }
+    defer std.sync.Shared.release_mutex(move channels)
+    if message.starts_with("join:") {
+        let topic: str = message[5..message.len()].clone()
+        let _ok: bool = channels_join(channels, id, topic)
+        let users: Vec<str> = channels_presence(channels, topic)
+        return .Some(presence_envelope(topic, users))
+    }
+    if message.starts_with("leave:") {
+        let topic: str = message[6..message.len()].clone()
+        channels_leave(channels, id, topic)
+        return .Some("{\"type\":\"left\",\"topic\":${std.json.encode<str>(topic)}}")
+    }
+    if message.starts_with("track:") {
+        let rest = split2(message[6..message.len()].clone())
+        channels_track(channels, id, rest.0, rest.1)
+        return .Some("")
+    }
+    if message.starts_with("publish:") {
+        let rest = split2(message[8..message.len()].clone())
+        let _sent: u64 = channels_publish(channels, rest.0, rest.1)
+        return .Some("")
+    }
+    .None
+}
+
+// A share of the channel store, for adapters that must unsubscribe
+// after their connection scope has ended.
+pub fn App.channels_handle(app: App) -> Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> {
+    match app.channels {
+        .Some(handle) => .Some(handle.share()),
+        .None => .None,
+    }
+}

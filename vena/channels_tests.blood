@@ -1,0 +1,108 @@
+namespace vena
+
+test "pubsub broadcast reaches topic subscribers only" {
+    let channels = channels_open()
+    let alice: u64 = channels_subscribe(channels)
+    let bob: u64 = channels_subscribe(channels)
+    let carol: u64 = channels_subscribe(channels)
+    let _a: bool = channels_join(channels, alice, "room:1")
+    let _b: bool = channels_join(channels, bob, "room:1")
+    let _c: bool = channels_join(channels, carol, "room:2")
+    assert channels_publish(channels, "room:1", "hello") == 2
+    let alice_inbox: Vec<str> = channels_drain(channels, alice)
+    assert alice_inbox.len() == 1
+    assert alice_inbox[0] == "{\"type\":\"broadcast\",\"topic\":\"room:1\",\"data\":\"hello\"}"
+    assert channels_drain(channels, bob).len() == 1
+    assert channels_drain(channels, carol).len() == 0
+    assert channels_drain(channels, alice).len() == 0
+    channels_unsubscribe(channels, alice)
+    assert channels_publish(channels, "room:1", "again") == 1
+    std.sync.Shared.release_mutex(move channels)
+}
+
+priv fn publish_handler(ctx: Context) -> Response {
+    let sent: u64 = ctx.publish("room:1", "from http")
+    Response.text(200, "${sent}")
+}
+
+test "handler publishes through context" {
+    let channels = channels_open()
+    let sub: u64 = channels_subscribe(channels)
+    let _joined: bool = channels_join(channels, sub, "room:1")
+    let app = App.new()
+    app.with_channels(channels.share())
+    app.post("/shout", publish_handler)
+    let resp = app.handle(move Request.new(.Post, "/shout"))
+    assert resp.status == 200
+    assert resp.body == "1"
+    assert channels_drain(channels, sub).len() == 1
+    app.close()
+    std.sync.Shared.release_mutex(move channels)
+}
+
+test "presence tracks join and leave" {
+    let channels = channels_open()
+    let alice: u64 = channels_subscribe(channels)
+    let bob: u64 = channels_subscribe(channels)
+    channels_track(channels, alice, "room:1", "alice")
+    channels_track(channels, bob, "room:1", "bob")
+    let users: Vec<str> = channels_presence(channels, "room:1")
+    assert users.len() == 2
+    // Bob saw a presence envelope naming both users.
+    let bob_inbox: Vec<str> = channels_drain(channels, bob)
+    assert bob_inbox.len() == 1
+    assert (try { bob_inbox[0].find("alice")? } catch { _ => 9999 }) < bob_inbox[0].len()
+    channels_unsubscribe(channels, alice)
+    let after: Vec<str> = channels_presence(channels, "room:1")
+    assert after.len() == 1
+    assert after[0] == "bob"
+    // Bob is told Alice left.
+    let update: Vec<str> = channels_drain(channels, bob)
+    assert update.len() == 1
+    assert (try { update[0].find("\"users\":[\"bob\"]")? } catch { _ => 9999 }) < update[0].len()
+    std.sync.Shared.release_mutex(move channels)
+}
+
+test "ws channel commands" {
+    let channels = channels_open()
+    let app = App.new()
+    app.with_channels(channels.share())
+    let sub: u64 = app.ws_subscribe()
+    assert sub != 0
+    let joined: str = app.ws_command(sub, "join:room:1") ?? ""
+    assert (try { joined.find("\"type\":\"presence\"")? } catch { _ => 9999 }) < joined.len()
+    let _tracked: str = app.ws_command(sub, "track:room:1|alice") ?? "missing"
+    assert app.ws_command(sub, "hello") is .None
+    let _published: str = app.ws_command(sub, "publish:room:1|hi there") ?? "missing"
+    let inbox: Vec<str> = app.ws_drain(sub)
+    assert inbox.len() == 2
+    app.ws_unsubscribe(sub)
+    app.close()
+    std.sync.Shared.release_mutex(move channels)
+}
+
+priv fn counter_page(ctx: Context) -> str {
+    "<h1>Count</h1><button data-vena-event=\"inc\">+</button>"
+}
+
+priv fn counter_event(ctx: Context, event: str) -> bool {
+    event.starts_with("inc")
+}
+
+test "liveview render, event, patch, page" {
+    let app = App.new()
+    app.live_events("/counter", counter_page, counter_event)
+    let html: str = app.live_render(move Request.new(.Get, "/counter")) ?? ""
+    assert (try { html.find("Count")? } catch { _ => 9999 }) < html.len()
+    assert app.live_render(move Request.new(.Get, "/other")) is .None
+    assert app.live_event(move Request.new(.Get, "/counter"), "inc:")
+    assert !app.live_event(move Request.new(.Get, "/counter"), "noop:")
+    assert live_patch("<p>1</p>", "<p>1</p>") is .None
+    let patch: str = live_patch("<p>1</p>", "<p>2</p>") ?? ""
+    assert patch == "{\"type\":\"patch\",\"id\":\"vena-live\",\"html\":\"<p>2</p>\"}"
+    let resp = app.handle(move Request.new(.Get, "/counter"))
+    assert resp.status == 200
+    assert (try { resp.body.find("id=\"vena-live\"")? } catch { _ => 9999 }) < resp.body.len()
+    assert (try { resp.body.find("/__vena/live")? } catch { _ => 9999 }) < resp.body.len()
+    app.close()
+}

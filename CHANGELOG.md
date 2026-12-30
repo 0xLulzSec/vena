@@ -1,0 +1,48 @@
+# Changelog
+
+## v0.1.0 — first public release
+
+Vena is a full-stack web framework in pure Blood: the best ideas of
+Next.js/Nuxt/SvelteKit, Laravel/Rails, Django, FastAPI, Phoenix,
+Astro, Nest/Spring, and Fiber/Gin/Axum, rebuilt as one native binary
+with no Node/PHP/Python runtime.
+
+### Included
+
+- **Core** — declarative + file-based routing (`app/page.blood`,
+  `[id]`, `[...slug]`, route groups), SSR pages with layouts, custom
+  404, 405 + `Allow`, middleware (before/after, short-circuit),
+  sub-app mounting, SSG prerender.
+- **API** — typed JSON handlers, validation with 422 error bags,
+  auto-generated OpenAPI 3.1 + docs page.
+- **Data** — schema builder, migrations, bound-parameter query
+  builder, in-memory driver, and SQLite persistence behind a DB actor
+  (vendored public-domain amalgamation, checksum-verified fetch).
+- **Auth** — sessions with BLAKE3 tokens, HttpOnly cookies, argon2id
+  password hashing.
+- **Realtime** — WebSocket routes (pure-Blood SHA-1 + frame codec),
+  SSE, queues/jobs.
+- **Server** — pure-Blood HTTP/1.1 adapter: concurrent workers,
+  keep-alive, static assets with traversal guard, HEAD, security
+  headers, CORS + preflight.
+- **CLI** — `vena new`, `vena gen` (file-route codegen), `vena dev`
+  (watch + restart), `vena build` (single native binary).
+- **Interop** — `@vena/client` JS/TS client, typed client generation
+  from OpenAPI, adapters for Next.js, React, Vue/Nuxt,
+  Svelte/SvelteKit, Angular; INTEROP.md for backend frameworks.
+- **Channels + LiveView** — topic broadcast, presence, server-rendered
+  LiveView patches over WebSocket.
+- **Postgres** — pure-Blood wire-protocol driver (SCRAM-SHA-256)
+  behind the same DB actor protocol, verified live on PostgreSQL 16.
+- **HTTPS** — `vena-tls` TLS 1.3 in the binary via `tls.awslc`,
+  CA-verified live.
+- **Example + demo apps**, 43/43 workspace tests green on Blood
+  0.0.28.
+
+### Known limits
+
+See "Known limits and roadmap" in the README. Blood itself is
+pre-alpha and its crypto/TLS are unaudited upstream; Vena is an
+active development project, not production-hardened yet.
+
+Contributors and sponsors welcome — see CONTRIBUTING.md.

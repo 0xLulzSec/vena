@@ -46,6 +46,8 @@ priv fn create_note(ctx: vena.Context) -> vena.Response {
     v.min_len("title", input.title, 3)
     if !v.ok() { return v.error_response() }
     let id: i64 = ctx.sqlite_insert("notes", [("title", .Text(input.title.clone())), ("done", .Bool(input.done))])
+    let _broadcast: u64 = ctx.publish("notes", "{\"id\":${id},\"title\":${std.json.encode<str>(input.title)}}")
+    let _live: u64 = ctx.publish("live:/live", "created")
     let _queued: bool = ctx.enqueue("note-created", "{\"id\":${id}}")
     let row = ctx.sqlite_find("notes", id) ?? vena.Row { fields: [] }
     vena.Response.raw_json(201, note_json(row))
@@ -124,6 +126,14 @@ priv fn admin(ctx: vena.Context) -> str {
     "<h1>Admin</h1><table><tr><th>id</th><th>title</th><th>done</th></tr>${rows}</table>"
 }
 
+priv fn live_notes(ctx: vena.Context) -> str {
+    let items: str = ""
+    for row in ctx.sqlite_all("notes") {
+        items.push("<li>${vena.esc(row.text("title"))}</li>")
+    }
+    "<h1>Live notes</h1><ul>${items}</ul><p>POST /api/notes and this page patches itself.</p>"
+}
+
 priv fn echo_ws(ctx: vena.Context, message: str) -> str {
     "echo:${message} (notes=${ctx.sqlite_count("notes")})"
 }
@@ -149,6 +159,8 @@ pub fn build_app() -> vena.App {
     app.add_doc(.Get, "/api/events", "Server-sent events", events)
     app.page("/admin", admin)
     app.ws("/ws/echo", echo_ws)
+    app.ws("/ws/room", echo_ws)
+    app.live("/live", live_notes)
     move app
 }
 
@@ -156,7 +168,7 @@ priv fn release_db_actor(move state: std.sync.Shared<std.sync.Mutex<std.sync.Sin
     std.sync.Shared.release_mutex_with(move state, { move sink => std.sync.Sink.release(move sink) })
 }
 
-pub layer ExampleApp(move db_actor: std.sync.Shared<std.sync.Mutex<std.sync.Sink<vena.DbRequest>>>, move sessions: std.sync.Shared<std.sync.Mutex<vena.SessionStore>>, move queue: std.sync.Shared<std.sync.Mutex<vena.QueueStore>>): vena.AppFactory {
+pub layer ExampleApp(move db_actor: std.sync.Shared<std.sync.Mutex<std.sync.Sink<vena.DbRequest>>>, move sessions: std.sync.Shared<std.sync.Mutex<vena.SessionStore>>, move queue: std.sync.Shared<std.sync.Mutex<vena.QueueStore>>, move channels: std.sync.Shared<std.sync.Mutex<vena.ChannelStore>>): vena.AppFactory {
     defer release_db_actor(move db_actor)
     fn build() -> vena.App {
         let app = build_app()
@@ -164,6 +176,7 @@ pub layer ExampleApp(move db_actor: std.sync.Shared<std.sync.Mutex<std.sync.Sink
         app.with_db_actor(move sink)
         app.with_sessions(sessions.share())
         app.with_queue(queue.share())
+        app.with_channels(channels.share())
         move app
     }
 }
@@ -183,7 +196,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         }
         let requests = std.sync.Channel.new<vena.DbRequest>(128)
         let sink = requests.sink()
-        provide { ExampleApp(move std.sync.Shared.new_mutex(sink), move vena.sessions_open(), move vena.queue_open()) } {
+        provide { ExampleApp(move std.sync.Shared.new_mutex(sink), move vena.sessions_open(), move vena.queue_open(), move vena.channels_open()) } {
             let port_text: str = std.sys.Env.var("PORT") ?? "3000"
             let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
             scope {
