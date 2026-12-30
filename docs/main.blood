@@ -40,6 +40,9 @@ priv fn nav_html(current: str) -> str {
         let active: str = if current == href { " class=\"active\"" } else { "" }
         out.push_str("<a${active} href=\"${href}\">${vena.esc(page.title)}</a>")
     }
+    out.push_str("<h2>Tools</h2>")
+    let tools_active: str = if current == "/tools" { " class=\"active\"" } else { "" }
+    out.push_str("<a${tools_active} href=\"/tools\">Encryption tools</a>")
     out.push_str("<h2>Project</h2>")
     out.push_str("<a href=\"https://github.com/0xLulzSec/vena\">GitHub</a>")
     out.push_str("<a href=\"https://github.com/0xLulzSec/vena/releases\">Releases</a>")
@@ -50,6 +53,7 @@ priv fn nav_html(current: str) -> str {
 priv fn title_for(path: str) -> str {
     if path == "/" { return "Vena — full-stack framework in pure Blood" }
     if path == "/search" { return "Search — Vena docs" }
+    if path == "/tools" { return "Encryption tools — Vena" }
     if path.starts_with("/docs/") {
         let slug: str = path[6..path.len()].clone()
         match page_by_slug(slug) {
@@ -78,7 +82,7 @@ priv fn layout(ctx: vena.Context, move children: str) -> str {
     let canonical: str = "https://vena.rebirth666.com${path}"
     let nav: str = nav_html(path)
     let home_active: str = if path == "/" { " class=\"active\"" } else { "" }
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${title}</title><meta name=\"description\" content=\"${description}\"><link rel=\"canonical\" href=\"${canonical}\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"Vena\"><meta property=\"og:title\" content=\"${title}\"><meta property=\"og:description\" content=\"${description}\"><meta property=\"og:url\" content=\"${canonical}\"><meta property=\"og:image\" content=\"https://vena.rebirth666.com/public/logo-hero-1120.jpg\"><meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:title\" content=\"${title}\"><meta name=\"twitter:description\" content=\"${description}\"><meta name=\"twitter:image\" content=\"https://vena.rebirth666.com/public/logo-hero-1120.jpg\"><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\",\"name\":\"Vena\",\"applicationCategory\":\"DeveloperApplication\",\"operatingSystem\":\"Linux, macOS, Windows\",\"description\":\"${description}\",\"url\":\"${canonical}\",\"license\":\"https://opensource.org/licenses/MIT\",\"offers\":{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\"}}</script><link rel=\"icon\" href=\"/public/logo-mark.svg\"><link rel=\"stylesheet\" href=\"/public/style.css?v=7\"><script defer src=\"/public/search.js?v=7\"></script></head><body><header class=\"topbar\"><button class=\"menu-button\" type=\"button\" aria-label=\"Open navigation\" aria-expanded=\"false\">☰</button><a class=\"brand\" href=\"/\"><img src=\"/public/logo-dark.svg\" alt=\"Vena\"><span>docs · v0.3.0</span></a><form class=\"searchbox\" action=\"/search\" method=\"get\" role=\"search\"><input type=\"search\" name=\"q\" placeholder=\"Search docs  (Ctrl+K)\" aria-label=\"Search documentation\"><button type=\"submit\">Search</button></form><nav class=\"topnav\"><a class=\"hide-mobile\" href=\"/docs/quick-start\">Quick start</a><a class=\"hide-mobile\" href=\"/docs/deployment\">Deploy</a><a href=\"https://github.com/0xLulzSec/vena\">GitHub</a></nav></header><div class=\"layout\"><aside class=\"sidebar\"><h2>Start</h2><a${home_active} href=\"/\">Overview</a>${nav}</aside><main>${children}</main></div><footer><img src=\"/public/logo-mark.svg\" alt=\"\"><strong>vena</strong> — full-stack framework in pure Blood · MIT licensed · Built with <a href=\"https://blood-lang.org\">Blood</a>, a programming language by Anomaly. Vena is an independent open-source project, not affiliated with or endorsed by Anomaly.</footer></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${title}</title><meta name=\"description\" content=\"${description}\"><link rel=\"canonical\" href=\"${canonical}\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"Vena\"><meta property=\"og:title\" content=\"${title}\"><meta property=\"og:description\" content=\"${description}\"><meta property=\"og:url\" content=\"${canonical}\"><meta property=\"og:image\" content=\"https://vena.rebirth666.com/public/logo-hero-1120.jpg\"><meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:title\" content=\"${title}\"><meta name=\"twitter:description\" content=\"${description}\"><meta name=\"twitter:image\" content=\"https://vena.rebirth666.com/public/logo-hero-1120.jpg\"><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\",\"name\":\"Vena\",\"applicationCategory\":\"DeveloperApplication\",\"operatingSystem\":\"Linux, macOS, Windows\",\"description\":\"${description}\",\"url\":\"${canonical}\",\"license\":\"https://opensource.org/licenses/MIT\",\"offers\":{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\"}}</script><link rel=\"icon\" href=\"/public/logo-mark.svg\"><link rel=\"stylesheet\" href=\"/public/style.css?v=7\"><script defer src=\"/public/search.js?v=7\"></script></head><body><header class=\"topbar\"><button class=\"menu-button\" type=\"button\" aria-label=\"Open navigation\" aria-expanded=\"false\">☰</button><a class=\"brand\" href=\"/\"><img src=\"/public/logo-dark.svg\" alt=\"Vena\"><span>docs · v0.3.0</span></a><form class=\"searchbox\" action=\"/search\" method=\"get\" role=\"search\"><input type=\"search\" name=\"q\" placeholder=\"Search docs  (Ctrl+K)\" aria-label=\"Search documentation\"><button type=\"submit\">Search</button></form><nav class=\"topnav\"><a class=\"hide-mobile\" href=\"/docs/quick-start\">Quick start</a><a class=\"hide-mobile\" href=\"/docs/deployment\">Deploy</a><a href=\"/tools\">Tools</a><a href=\"https://github.com/0xLulzSec/vena\">GitHub</a></nav></header><div class=\"layout\"><aside class=\"sidebar\"><h2>Start</h2><a${home_active} href=\"/\">Overview</a>${nav}</aside><main>${children}</main></div><footer><img src=\"/public/logo-mark.svg\" alt=\"\"><strong>vena</strong> — full-stack framework in pure Blood · MIT licensed · Built with <a href=\"https://blood-lang.org\">Blood</a>, a programming language by Anomaly. Vena is an independent open-source project, not affiliated with or endorsed by Anomaly.</footer></body></html>"
 }
 
 priv fn feature_card(slug: str, title: str, text: str) -> str {
@@ -216,11 +220,16 @@ priv fn search_api(ctx: vena.Context) -> vena.Response {
 }
 
 pub fn build_app() -> vena.App {
+    build_app_with_seed("vena-tools-test-seed")
+}
+
+pub fn build_app_with_seed(seed_hex: str) -> vena.App {
     let app = vena.App.new()
     app.with_layout(layout)
     app.with_not_found(not_found)
     app.after(vena.security_headers)
     app.page("/", home)
+    register_tools(mut app, seed_hex)
     app.get("/sitemap.xml", sitemap)
     app.get("/robots.txt", robots)
     app.get("/docs/{slug}", topic)
@@ -230,9 +239,9 @@ pub fn build_app() -> vena.App {
     move app
 }
 
-pub layer DocsApp(): vena.AppFactory {
+pub layer DocsApp(move seed_hex: str): vena.AppFactory {
     fn build() -> vena.App {
-        build_app()
+        build_app_with_seed(seed_hex)
     }
 }
 
@@ -302,7 +311,10 @@ priv fn prerender(dist: str, public_dir: str) needs { std.sys.Fs, std.sys.Stdio 
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, DocsApp() } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let seed_bytes: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => [] }
+        let seed_hex: str = std.enc.hex_str(seed_bytes)
+        provide { DocsApp(move seed_hex) } {
         let public_dir: str = std.sys.Env.var("PUBLIC_DIR") ?? "public"
         let prerender_flag: str = std.sys.Env.var("PRERENDER") ?? ""
         if prerender_flag == "1" {
@@ -317,6 +329,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
                 static_dir: public_dir,
                 static_prefix: "/public/",
             })?
+        }
         }
     }
 }

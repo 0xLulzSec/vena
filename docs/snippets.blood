@@ -1,0 +1,392 @@
+namespace docs
+
+// Cross-language snippets for the tools format:
+// base64(salt[16] || nonce[12] || AES-256-GCM ciphertext || tag[16]),
+// key = PBKDF2-HMAC-SHA256(password, salt, 600_000, 32), AAD "vena-tools-v1".
+// Stored as text/plain blocks; the page JS copies them verbatim.
+
+priv fn snippets_html() -> str {
+    r#"
+<script type="text/plain" id="snippet-javascript">
+// Node.js >= 18, zero dependencies. TypeScript: same code with types.
+const crypto = require('crypto');
+const AAD = Buffer.from('vena-tools-v1');
+const key = (password, salt) => crypto.pbkdf2Sync(password, salt, 600000, 32, 'sha256');
+
+function encrypt(password, plaintext) {
+  const salt = crypto.randomBytes(16);
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key(password, salt), nonce);
+  cipher.setAAD(AAD);
+  const body = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return Buffer.concat([salt, nonce, body, cipher.getAuthTag()]).toString('base64');
+}
+
+function decrypt(password, payloadB64) {
+  const payload = Buffer.from(payloadB64, 'base64');
+  const salt = payload.subarray(0, 16), nonce = payload.subarray(16, 28);
+  const sealed = payload.subarray(28);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key(password, salt), nonce);
+  decipher.setAAD(AAD);
+  decipher.setAuthTag(sealed.subarray(sealed.length - 16));
+  return Buffer.concat([decipher.update(sealed.subarray(0, sealed.length - 16)), decipher.final()]).toString('utf8');
+}
+</script>
+<script type="text/plain" id="snippet-python">
+# pip install cryptography
+import base64, hashlib, os
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+AAD = b"vena-tools-v1"
+
+def _key(password: str, salt: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600_000, 32)
+
+def encrypt(password: str, plaintext: str) -> str:
+    salt, nonce = os.urandom(16), os.urandom(12)
+    sealed = AESGCM(_key(password, salt)).encrypt(nonce, plaintext.encode(), AAD)
+    return base64.b64encode(salt + nonce + sealed).decode()
+
+def decrypt(password: str, payload_b64: str) -> str:
+    payload = base64.b64decode(payload_b64)
+    salt, nonce, sealed = payload[:16], payload[16:28], payload[28:]
+    return AESGCM(_key(password, salt)).decrypt(nonce, sealed, AAD).decode()
+</script>
+<script type="text/plain" id="snippet-php">
+&lt;?php
+// PHP >= 7.1 with OpenSSL. Format: base64(salt[16].nonce[12].ciphertext.tag[16])
+function vena_key(string $password, string $salt): string {
+    return hash_pbkdf2('sha256', $password, $salt, 600000, 32, true);
+}
+function vena_encrypt(string $password, string $plaintext): string {
+    $salt = random_bytes(16);
+    $nonce = random_bytes(12);
+    $tag = '';
+    $body = openssl_encrypt($plaintext, 'aes-256-gcm', vena_key($password, $salt),
+        OPENSSL_RAW_DATA, $nonce, $tag, 'vena-tools-v1', 16);
+    return base64_encode($salt . $nonce . $body . $tag);
+}
+function vena_decrypt(string $password, string $payloadB64): string|false {
+    $payload = base64_decode($payloadB64, true);
+    $salt = substr($payload, 0, 16);
+    $nonce = substr($payload, 16, 12);
+    $tag = substr($payload, -16);
+    $body = substr($payload, 28, -16);
+    return openssl_decrypt($body, 'aes-256-gcm', vena_key($password, $salt),
+        OPENSSL_RAW_DATA, $nonce, $tag, 'vena-tools-v1');
+}
+</script>
+<script type="text/plain" id="snippet-go">
+// go get golang.org/x/crypto
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+
+	"golang.org/x/crypto/pbkdf2"
+)
+
+var aad = []byte("vena-tools-v1")
+
+func gcm(password string, salt []byte) cipher.AEAD {
+	key := pbkdf2.Key([]byte(password), salt, 600000, 32, sha256.New)
+	block, _ := aes.NewCipher(key)
+	g, _ := cipher.NewGCM(block)
+	return g
+}
+
+func Encrypt(password, plaintext string) string {
+	salt := make([]byte, 16)
+	nonce := make([]byte, 12)
+	rand.Read(salt)
+	rand.Read(nonce)
+	sealed := gcm(password, salt).Seal(nil, nonce, []byte(plaintext), aad)
+	payload := append(append(salt, nonce...), sealed...)
+	return base64.StdEncoding.EncodeToString(payload)
+}
+
+func Decrypt(password, payloadB64 string) (string, error) {
+	payload, err := base64.StdEncoding.DecodeString(payloadB64)
+	if err != nil {
+		return "", err
+	}
+	salt, nonce, sealed := payload[:16], payload[16:28], payload[28:]
+	plain, err := gcm(password, salt).Open(nil, nonce, sealed, aad)
+	return string(plain), err
+}
+</script>
+<script type="text/plain" id="snippet-java">
+// Java 17+, standard library only.
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.Base64;
+import javax.crypto.Cipher;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
+import javax.crypto.spec.SecretKeySpec;
+
+public class VenaCrypto {
+    private static final byte[] AAD = "vena-tools-v1".getBytes(StandardCharsets.UTF_8);
+
+    private static SecretKeySpec key(String password, byte[] salt) throws Exception {
+        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, 600_000, 256);
+        byte[] raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec).getEncoded();
+        return new SecretKeySpec(raw, "AES");
+    }
+
+    public static String encrypt(String password, String plaintext) throws Exception {
+        SecureRandom random = new SecureRandom();
+        byte[] salt = new byte[16], nonce = new byte[12];
+        random.nextBytes(salt);
+        random.nextBytes(nonce);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, key(password, salt), new GCMParameterSpec(128, nonce));
+        cipher.updateAAD(AAD);
+        byte[] sealed = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+        byte[] payload = new byte[28 + sealed.length];
+        System.arraycopy(salt, 0, payload, 0, 16);
+        System.arraycopy(nonce, 0, payload, 16, 12);
+        System.arraycopy(sealed, 0, payload, 28, sealed.length);
+        return Base64.getEncoder().encodeToString(payload);
+    }
+
+    public static String decrypt(String password, String payloadB64) throws Exception {
+        byte[] payload = Base64.getDecoder().decode(payloadB64);
+        byte[] salt = java.util.Arrays.copyOfRange(payload, 0, 16);
+        byte[] nonce = java.util.Arrays.copyOfRange(payload, 16, 28);
+        byte[] sealed = java.util.Arrays.copyOfRange(payload, 28, payload.length);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, key(password, salt), new GCMParameterSpec(128, nonce));
+        cipher.updateAAD(AAD);
+        return new String(cipher.doFinal(sealed), StandardCharsets.UTF_8);
+    }
+}
+</script>
+<script type="text/plain" id="snippet-csharp">
+// .NET 8, standard library only.
+using System.Security.Cryptography;
+using System.Text;
+
+public static class VenaCrypto
+{
+    private static readonly byte[] Aad = Encoding.UTF8.GetBytes("vena-tools-v1");
+
+    private static byte[] Key(string password, byte[] salt) =>
+        Rfc2898DeriveBytes.Pbkdf2(password, salt, 600_000, HashAlgorithmName.SHA256, 32);
+
+    public static string Encrypt(string password, string plaintext)
+    {
+        byte[] salt = RandomNumberGenerator.GetBytes(16);
+        byte[] nonce = RandomNumberGenerator.GetBytes(12);
+        byte[] plain = Encoding.UTF8.GetBytes(plaintext);
+        byte[] body = new byte[plain.Length];
+        byte[] tag = new byte[16];
+        using var aes = new AesGcm(Key(password, salt), 16);
+        aes.Encrypt(nonce, plain, body, tag, Aad);
+        return Convert.ToBase64String([.. salt, .. nonce, .. body, .. tag]);
+    }
+
+    public static string Decrypt(string password, string payloadB64)
+    {
+        byte[] payload = Convert.FromBase64String(payloadB64);
+        byte[] salt = payload[..16], nonce = payload[16..28];
+        byte[] body = payload[28..^16], tag = payload[^16..];
+        byte[] plain = new byte[body.Length];
+        using var aes = new AesGcm(Key(password, salt), 16);
+        aes.Decrypt(nonce, body, tag, plain, Aad);
+        return Encoding.UTF8.GetString(plain);
+    }
+}
+</script>
+<script type="text/plain" id="snippet-rust">
+// Cargo.toml: aes-gcm = "0.10", pbkdf2 = "0.12", sha2 = "0.10",
+//             base64 = "0.22", rand = "0.8"
+use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rand::RngCore;
+
+const AAD: &amp;[u8] = b"vena-tools-v1";
+
+fn key(password: &amp;str, salt: &amp;[u8]) -&gt; [u8; 32] {
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::&lt;sha2::Sha256&gt;(password.as_bytes(), salt, 600_000, &amp;mut out);
+    out
+}
+
+pub fn encrypt(password: &amp;str, plaintext: &amp;str) -&gt; String {
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&amp;mut salt);
+    rand::thread_rng().fill_bytes(&amp;mut nonce);
+    let cipher = Aes256Gcm::new(&amp;key(password, &amp;salt).into());
+    let sealed = cipher
+        .encrypt(Nonce::from_slice(&amp;nonce), Payload { msg: plaintext.as_bytes(), aad: AAD })
+        .expect("encrypt");
+    STANDARD.encode([&amp;salt[..], &amp;nonce[..], &amp;sealed[..]].concat())
+}
+
+pub fn decrypt(password: &amp;str, payload_b64: &amp;str) -&gt; Result&lt;String, Box&lt;dyn std::error::Error&gt;&gt; {
+    let payload = STANDARD.decode(payload_b64)?;
+    let (salt, rest) = payload.split_at(16);
+    let (nonce, sealed) = rest.split_at(12);
+    let cipher = Aes256Gcm::new(&amp;key(password, salt).into());
+    let plain = cipher.decrypt(
+        Nonce::from_slice(nonce),
+        Payload { msg: sealed, aad: AAD },
+    ).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8(plain)?)
+}
+</script>
+<script type="text/plain" id="snippet-ruby">
+# Ruby >= 3.0, standard library only.
+require "openssl"
+require "base64"
+require "securerandom"
+
+AAD = "vena-tools-v1"
+
+def vena_key(password, salt)
+  OpenSSL::PKCS5.pbkdf2_hmac(password, salt, 600_000, 32, OpenSSL::Digest::SHA256.new)
+end
+
+def vena_encrypt(password, plaintext)
+  salt = SecureRandom.random_bytes(16)
+  nonce = SecureRandom.random_bytes(12)
+  cipher = OpenSSL::Cipher.new("aes-256-gcm").encrypt
+  cipher.key = vena_key(password, salt)
+  cipher.iv = nonce
+  cipher.auth_data = AAD
+  body = cipher.update(plaintext) + cipher.final
+  Base64.strict_encode64(salt + nonce + body + cipher.auth_tag(16))
+end
+
+def vena_decrypt(password, payload_b64)
+  payload = Base64.strict_decode64(payload_b64)
+  salt, nonce = payload[0, 16], payload[16, 12]
+  tag, body = payload[-16, 16], payload[28...-16]
+  cipher = OpenSSL::Cipher.new("aes-256-gcm").decrypt
+  cipher.key = vena_key(password, salt)
+  cipher.iv = nonce
+  cipher.auth_tag = tag
+  cipher.auth_data = AAD
+  cipher.update(body) + cipher.final
+end
+</script>
+<script type="text/plain" id="snippet-swift">
+// Swift 5.9+, CryptoKit + CommonCrypto (PBKDF2).
+import CommonCrypto
+import CryptoKit
+import Foundation
+
+let aad = Data("vena-tools-v1".utf8)
+
+func venaKey(password: String, salt: Data) -&gt; SymmetricKey {
+    var derived = [UInt8](repeating: 0, count: 32)
+    _ = CCKeyDerivationPBKDF(
+        CCPBKDFAlgorithm(kCCPBKDF2), password, password.utf8.count,
+        [UInt8](salt), salt.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+        600_000, &amp;derived, derived.count)
+    return SymmetricKey(data: derived)
+}
+
+func venaEncrypt(password: String, plaintext: String) throws -&gt; String {
+    let salt = Data((0..&lt;16).map { _ in UInt8.random(in: .min ... .max) })
+    let nonce = AES.GCM.Nonce()
+    let sealed = try AES.GCM.seal(
+        Data(plaintext.utf8), using: venaKey(password: password, salt: salt),
+        nonce: nonce, authenticating: aad)
+    let payload = salt + Data(nonce) + sealed.ciphertext + sealed.tag
+    return payload.base64EncodedString()
+}
+
+func venaDecrypt(password: String, payloadB64: String) throws -&gt; String {
+    let payload = Data(base64Encoded: payloadB64)!
+    let salt = payload[0..&lt;16]
+    let box = try AES.GCM.SealedBox(
+        nonce: AES.GCM.Nonce(data: payload[16..&lt;28]),
+        ciphertext: payload[28..&lt;(payload.count - 16)],
+        tag: payload[(payload.count - 16)..&lt;payload.count])
+    let plain = try AES.GCM.open(
+        box, using: venaKey(password: password, salt: Data(salt)), authenticating: aad)
+    return String(decoding: plain, as: UTF8.self)
+}
+</script>
+<script type="text/plain" id="snippet-kotlin">
+// Kotlin/JVM + Android, javax.crypto only.
+import android.util.Base64 // JVM: java.util.Base64
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+
+object VenaCrypto {
+    private val AAD = "vena-tools-v1".toByteArray()
+
+    private fun key(password: String, salt: ByteArray): SecretKeySpec {
+        val spec = PBEKeySpec(password.toCharArray(), salt, 600_000, 256)
+        val raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            .generateSecret(spec).encoded
+        return SecretKeySpec(raw, "AES")
+    }
+
+    fun encrypt(password: String, plaintext: String): String {
+        val random = SecureRandom()
+        val salt = ByteArray(16).also(random::nextBytes)
+        val nonce = ByteArray(12).also(random::nextBytes)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key(password, salt), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(AAD)
+        val sealed = cipher.doFinal(plaintext.toByteArray())
+        return Base64.encodeToString(salt + nonce + sealed, Base64.NO_WRAP)
+    }
+
+    fun decrypt(password: String, payloadB64: String): String {
+        val payload = Base64.decode(payloadB64, Base64.NO_WRAP)
+        val salt = payload.copyOfRange(0, 16)
+        val nonce = payload.copyOfRange(16, 28)
+        val sealed = payload.copyOfRange(28, payload.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(password, salt), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(AAD)
+        return String(cipher.doFinal(sealed))
+    }
+}
+</script>
+<script type="text/plain" id="snippet-blood">
+// Blood 0.0.28 + official crypto package (dep "crypto", source .Blood).
+// This is the exact construction the tools on this page run.
+pub fn encrypt(password: str, plaintext: str, salt: Vec&lt;u8&gt;, nonce: Vec&lt;u8&gt;) -&gt; Option&lt;str&gt; {
+    provide { crypto.Unaudited } {
+        let key_bytes: Vec&lt;u8&gt; = pbkdf2_sha256(
+            std.bytes.of_str(password), salt, 600000, 32)
+        let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? }
+            catch { _ =&gt; return .None }
+        let n = try { crypto.aes_gcm.Nonce.from_bytes(nonce)? }
+            catch { _ =&gt; { k.wipe(); return .None } }
+        let sealed = try {
+            k.seal(n, std.bytes.of_str("vena-tools-v1"),
+                   std.bytes.of_str(plaintext))?
+        } catch { _ =&gt; { k.wipe(); return .None } }
+        k.wipe()
+        let payload: Vec&lt;u8&gt; = []
+        for b in salt { payload.push(b) }
+        for b in nonce { payload.push(b) }
+        for b in sealed { payload.push(b) }
+        .Some(std.enc.base64_str(payload, .Standard))
+    }
+}
+// pbkdf2_sha256: HMAC-SHA256 loop over std.crypto.HmacSha256
+// (full source: docs/tools.blood in github.com/0xLulzSec/vena).
+// Decrypt mirrors this with k.open(...) after slicing
+// salt = payload[0..16], nonce = payload[16..28], sealed = payload[28..].
+</script>
+"#
+}
