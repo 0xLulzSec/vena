@@ -59,6 +59,57 @@ app.ws("/ws/echo", echo_ws)</code></pre>
 "#,
         },
         Page {
+            slug: "comparison",
+            title: "Vena vs every framework",
+            section: "Start",
+            summary: "An honest comparison with Next.js, Laravel, Rails, Django, FastAPI, Phoenix, Astro, Nest, Spring, Fiber, and Axum — including where they win.",
+            keywords: "comparison vs nextjs laravel rails django fastapi phoenix astro nest spring fiber axum benchmark",
+            body: r#"
+<p class="lede">Vena adapts the best idea of each established framework and rebuilds it in pure Blood, deploying as one native binary. This page is honest about both sides: what Vena takes from each, and where the original still wins.</p>
+<h2>What Vena adapts from each</h2>
+<table>
+<tr><th>Framework</th><th>Idea Vena adapts</th><th>Where the original still wins</th></tr>
+<tr><td><strong>Next.js / Nuxt / SvelteKit</strong></td><td>File-based routing, per-method route exports, typed params, SSR layouts, API routes, middleware, metadata, SSG prerender</td><td>React/Vue/Svelte component ecosystem, RSC, image CDN, Vercel edge, huge hiring pool</td></tr>
+<tr><td><strong>Laravel</strong></td><td>Convention over configuration, CLI generators, queues with delays/retries, auth, validation error bags, admin</td><td>Eloquent, Blade, Forge/Vapor, package ecosystem, mature docs and community</td></tr>
+<tr><td><strong>Rails</strong></td><td>Convention, migrations, jobs, channels, one-framework-for-everything philosophy</td><td>Active Record, Hotwire maturity, gems, decades of production hardening</td></tr>
+<tr><td><strong>Django</strong></td><td>Admin panel generated from models, security defaults (CSRF, headers, sessions), forms with per-field errors</td><td>ORM depth, admin maturity, Python data/ML ecosystem</td></tr>
+<tr><td><strong>FastAPI</strong></td><td>Type-driven validation, automatic OpenAPI 3.1 + docs page, dependency injection (as data in Context)</td><td>Pydantic depth, async ecosystem, Python libraries, OpenAPI tooling maturity</td></tr>
+<tr><td><strong>Phoenix</strong></td><td>Channels, presence, LiveView with per-node diffs, PubSub-style broadcast, actor model (DB actors)</td><td>BEAM fault tolerance, distributed clustering, LiveView maturity, Elixir ecosystem</td></tr>
+<tr><td><strong>Astro</strong></td><td>Islands: hydrate only interactive parts, lazy islands, WASM island API</td><td>Content collections, MDX, framework-component islands (React/Vue/Svelte in one page)</td></tr>
+<tr><td><strong>Nest / Spring</strong></td><td>Modules via mounts, guards/interceptors as middleware, DI mapped to Blood patterns</td><td>Decorator metadata, enterprise ecosystem, DI container depth</td></tr>
+<tr><td><strong>Fiber / Gin / Axum</strong></td><td>Fast router, middleware chain, typed handlers, low memory</td><td>Go/Rust ecosystems, battle-tested HTTP stacks, middleware catalogs</td></tr>
+<tr><td><strong>Express</strong></td><td>Simple handler model, middleware, static assets</td><td>npm ecosystem; raw GET throughput in our benchmark (below)</td></tr>
+</table>
+<h2>What only Vena does</h2>
+<ul>
+<li><strong>One native binary</strong> — framework, app, SQLite, TLS 1.3, HTTP/2, image optimization. No Node, PHP, Python, or Erlang runtime to install, patch, or keep alive.</li>
+<li><strong>Capability security</strong> — every package declares its caps (Clock, Fs, Net…); the compiler enforces least privilege per dependency edge.</li>
+<li><strong>Ownership and explicit effects</strong> — handlers are plain functions, dependencies are data in <code>Context</code>, resources are linear and closed explicitly.</li>
+<li><strong>DB actors</strong> — SQLite and Postgres behind the same message protocol, with reader pools; handlers never change when the engine does.</li>
+<li><strong>Small footprint</strong> — docs binary 774 KB, example with SQLite ~2.1 MB, ~18 MB RSS under load.</li>
+</ul>
+<h2>Measured, not claimed</h2>
+<p>Identical endpoints, 32 keep-alive connections, median of 3×10s on a shared VM (full method in <code>BENCHMARK.md</code>):</p>
+<table>
+<tr><th>Endpoint</th><th>Vena</th><th>FastAPI (1 worker)</th><th>Express</th></tr>
+<tr><td>GET /api/health</td><td>~6,300 req/s</td><td>1,791</td><td>10,636</td></tr>
+<tr><td>GET / (HTML)</td><td>5,882</td><td>1,954</td><td>11,235</td></tr>
+<tr><td>GET notes (SQLite)</td><td>3,998</td><td>1,348</td><td>5,991</td></tr>
+<tr><td>POST notes (SQLite)</td><td><strong>4,162</strong></td><td>1,872</td><td>3,247</td></tr>
+<tr><td>RSS under load</td><td><strong>17.7 MB</strong></td><td>49.6 MB</td><td>158 MB</td></tr>
+</table>
+<p>Vena leads POST throughput, p50 latency, and memory; Express leads raw GET throughput; Vena is ~2.2–3.5× single-worker FastAPI. A tail-latency fix cut p99 at 32 connections from ~330 ms to ~52 ms (threaded load generator).</p>
+<h2>Honest limits</h2>
+<ul>
+<li>Blood is <strong>pre-alpha</strong>: APIs move, crypto/TLS are unaudited, no production track record yet.</li>
+<li>No component ecosystem comparable to React/Vue; islands are JS/TS today.</li>
+<li>SSE is batched, HTTP/2 responses are buffered, cluster sync is one-shot without auth/TLS (private networks).</li>
+<li>Smaller community: fewer packages, answers, and hires than any framework above.</li>
+</ul>
+<div class="callout"><strong>Choose Vena when</strong> you want the whole stack in one small native binary with compiler-checked capabilities — and you are comfortable on a pre-alpha language. Choose the originals when ecosystem depth matters more.</div>
+"#,
+        },
+        Page {
             slug: "routing",
             title: "Routing, pages & layouts",
             section: "Build",
