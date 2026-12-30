@@ -12,3 +12,13 @@ document.addEventListener('keydown', (event) => {
     input.focus();
   }
 });
+
+const menuButton = document.querySelector('.menu-button');
+const sidebar = document.querySelector('.sidebar');
+if (menuButton && sidebar) {
+  menuButton.addEventListener('click', () => {
+    const open = sidebar.classList.toggle('open');
+    menuButton.setAttribute('aria-expanded', String(open));
+    menuButton.textContent = open ? '✕' : '☰';
+  });
+}
