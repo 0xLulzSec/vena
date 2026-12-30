@@ -1,21 +1,27 @@
-# Vena v0.1.0 — a full-stack framework in pure Blood 🩸
+# Vena v0.3.0 — a full-stack framework in pure Blood 🩸
 
 I built Vena: the best ideas of Next.js, Laravel, Rails, Django,
 FastAPI, Phoenix, Astro, and Nest — rebuilt in pure Blood, deploying
-as a single ~2 MB native binary. No Node, PHP, or Python runtime.
+as a single native binary. No Node, PHP, or Python runtime.
 
-What's in v0.1.0:
+What's in v0.3.0:
 
-- File-based routing, SSR + layouts, API routes, middleware, SSG
+- File-based routing (per-method exports, typed params), SSR +
+  layouts, API routes, middleware, SSG
 - Typed JSON APIs, validation, auto-generated OpenAPI + docs
-- SQLite persistence behind a DB actor, migrations, query builder
-- Auth/sessions, queues, SSE, WebSockets
-- Pure-Blood HTTP/1.1 server: concurrent workers, keep-alive, static
-  assets, security headers, CORS
+- SQLite + Postgres DB actors with reader pools, migrations,
+  Postgres sslmode TLS
+- Auth/sessions with expiry + rotation, CSRF, rate limiting
+- Channels, presence, LiveView per-node diffs, cluster fan-out
+- Queues with delays/retries, persistent event-log queue
+- HTTP/1.1, HTTP/2 (h2c + TLS ALPN), HTTPS TLS 1.3 in the binary
+- Multi-model admin, template components, islands, image
+  optimization
 - CLI: `vena new / gen / dev / build`
 - `@vena/client` JS/TS + adapters for Next.js, React, Vue, Svelte,
   Angular — it works with your existing stack
-- 32/32 tests green on Blood 0.0.28
+- Fetch it standalone: `blood pkg add github:0xLulzSec/vena@v0.3.0 --path vena`
+- 75/75 tests green on Blood 0.0.28
 
 Repo: https://github.com/0xLulzSec/vena (MIT)
 

@@ -82,3 +82,12 @@ test "static path guards traversal" {
     assert content_type_for("a/b.css") == "text/css; charset=utf-8"
     assert content_type_for("a/b.png") == "image/png"
 }
+
+test "serve config defaults" {
+    let config = ServeConfig {}
+    assert config.port == 3000
+    assert config.workers == 8
+    assert config.access_log == true
+    let quiet = ServeConfig { access_log: false }
+    assert quiet.access_log == false
+}

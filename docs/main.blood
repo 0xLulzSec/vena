@@ -1,0 +1,291 @@
+namespace docs
+
+// Vena's documentation site is itself a Vena app: SSR pages in a layout,
+// a dynamic topic route, server-side search, static assets, security
+// headers, and SSG prerendering through App.prerender.
+
+priv fn lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    lower_ascii(haystack).contains(lower_ascii(needle))
+}
+
+priv fn page_by_slug(slug: str) -> Option<Page> {
+    for page in pages() {
+        if page.slug == slug { return .Some(page.clone()) }
+    }
+    .None
+}
+
+priv fn nav_html(current: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let last_section: str = ""
+    for page in pages() {
+        if page.section != last_section {
+            out.push_str("<h2>${vena.esc(page.section)}</h2>")
+            last_section = page.section.clone()
+        }
+        let href: str = "/docs/${page.slug}"
+        let active: str = if current == href { " class=\"active\"" } else { "" }
+        out.push_str("<a${active} href=\"${href}\">${vena.esc(page.title)}</a>")
+    }
+    out.push_str("<h2>Project</h2>")
+    out.push_str("<a href=\"https://github.com/0xLulzSec/vena\">GitHub</a>")
+    out.push_str("<a href=\"https://github.com/0xLulzSec/vena/releases\">Releases</a>")
+    out.push_str("<a href=\"https://blood-lang.org\">Blood</a>")
+    out.to_str() ?? ""
+}
+
+priv fn title_for(path: str) -> str {
+    if path == "/" { return "Vena — full-stack framework in pure Blood" }
+    if path == "/search" { return "Search — Vena docs" }
+    if path.starts_with("/docs/") {
+        let slug: str = path[6..path.len()].clone()
+        match page_by_slug(slug) {
+            .Some(page) => return "${page.title} — Vena docs",
+            .None => return "Not found — Vena docs",
+        }
+    }
+    "Vena docs"
+}
+
+priv fn layout(ctx: vena.Context, move children: str) -> str {
+    let path: str = ctx.request.path.clone()
+    let title: str = vena.esc(title_for(path))
+    let nav: str = nav_html(path)
+    let home_active: str = if path == "/" { " class=\"active\"" } else { "" }
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${title}</title><meta name=\"description\" content=\"Documentation for Vena, a full-stack web framework in pure Blood.\"><link rel=\"icon\" href=\"/public/logo-mark.svg\"><link rel=\"stylesheet\" href=\"/public/style.css\"><script defer src=\"/public/search.js\"></script></head><body><header class=\"topbar\"><a class=\"brand\" href=\"/\"><img src=\"/public/logo-dark.svg\" alt=\"Vena\"><span>docs · v0.3.0</span></a><form class=\"searchbox\" action=\"/search\" method=\"get\" role=\"search\"><input type=\"search\" name=\"q\" placeholder=\"Search docs  (Ctrl+K)\" aria-label=\"Search documentation\"><button type=\"submit\">Search</button></form><nav class=\"topnav\"><a class=\"hide-mobile\" href=\"/docs/quick-start\">Quick start</a><a class=\"hide-mobile\" href=\"/docs/deployment\">Deploy</a><a href=\"https://github.com/0xLulzSec/vena\">GitHub</a></nav></header><div class=\"layout\"><aside class=\"sidebar\"><h2>Start</h2><a${home_active} href=\"/\">Overview</a>${nav}</aside><main>${children}</main></div><footer><img src=\"/public/logo-mark.svg\" alt=\"\"><strong>vena</strong> — full-stack framework in pure Blood · MIT licensed · Built with <a href=\"https://blood-lang.org\">Blood</a>, a programming language by Anomaly. Vena is an independent open-source project, not affiliated with or endorsed by Anomaly.</footer></body></html>"
+}
+
+priv fn feature_card(slug: str, title: str, text: str) -> str {
+    "<section class=\"card\"><h3><a href=\"/docs/${slug}\">${vena.esc(title)}</a></h3><p>${vena.esc(text)}</p></section>"
+}
+
+priv fn home(ctx: vena.Context) -> str {
+    let cards: str = "${feature_card("routing", "Routing & SSR", "File-based routes, typed params, layouts, middleware, mounts, and static generation.")}${feature_card("database", "SQLite & Postgres", "Schema, migrations, bound parameters, DB actors, reader pools, and Postgres TLS.")}${feature_card("realtime", "Channels & LiveView", "WebSockets, presence, per-node patches, forms, and cluster fan-out.")}${feature_card("transports", "HTTP/2 & TLS", "Concurrent HTTP/1.1, in-binary HTTPS, h2c, and ALPN HTTP/2.")}${feature_card("auth-security", "Auth & security", "Sessions, rotation, CSRF, rate limiting, queues, and security defaults.")}${feature_card("batteries", "Batteries included", "Multi-model admin, template components, islands, and image variants.")}"
+    "<section class=\"hero\"><img class=\"hero-logo\" src=\"/public/logo-dark.svg\" alt=\"Vena — full-stack framework in pure Blood\"><p class=\"eyebrow\">Documentation · v0.3.0</p><h1>The best ideas of every framework, rebuilt as one native binary.</h1><p class=\"lede\">Vena adapts Next.js, Laravel, Rails, Django, FastAPI, Phoenix, Astro, Nest, Spring, Fiber, and Axum to Blood's ownership model, typed effects, capability security, and native compilation. No Node, PHP, or Python runtime.</p><div class=\"hero-actions\"><a class=\"button\" href=\"/docs/quick-start\">Get started</a><a class=\"button ghost\" href=\"https://github.com/0xLulzSec/vena\">View on GitHub</a></div><div class=\"stats\"><div class=\"stat\"><strong>75/75</strong><span>workspace tests green</span></div><div class=\"stat\"><strong>1 binary</strong><span>framework + app + assets</span></div><div class=\"stat\"><strong>HTTP/2</strong><span>h2c and TLS ALPN</span></div><div class=\"stat\"><strong>MIT</strong><span>free and open source</span></div></div><h2>Quick start</h2><pre><code>blood build vena_cli.main -o /tmp/vena\n/tmp/vena new my-app\n/tmp/vena gen my-app\n/tmp/vena dev app.main my-app\n/tmp/vena build app.main my-app dist/app</code></pre><h2>Explore</h2><div class=\"grid\">${cards}</div><div class=\"callout\"><strong>Dogfooding:</strong> this site is a Vena app. Its pages, search, static assets, security headers, and prerendered HTML all run through the framework it documents.</div></section>"
+}
+
+priv fn pager(slug: str) -> str {
+    let all: Vec<Page> = pages()
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].slug == slug {
+            let prev: str = if i == 0 {
+                "<a href=\"/\">← Overview</a>"
+            } else {
+                "<a href=\"/docs/${all[i - 1].slug}\">← ${vena.esc(all[i - 1].title)}</a>"
+            }
+            let next: str = if i + 1 >= all.len() {
+                "<span></span>"
+            } else {
+                "<a href=\"/docs/${all[i + 1].slug}\">${vena.esc(all[i + 1].title)} →</a>"
+            }
+            return "<nav class=\"pager\">${prev}${next}</nav>"
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn topic(ctx: vena.Context) -> vena.Response {
+    let slug: str = ctx.param("slug") ?? ""
+    match page_by_slug(slug) {
+        .Some(page) => {
+            let body: str =
+                "<article class=\"article\"><p class=\"eyebrow\">${vena.esc(page.section)}</p><h1>${vena.esc(page.title)}</h1><p class=\"lede\">${vena.esc(page.summary)}</p>${page.body}${pager(page.slug)}</article>"
+            vena.Response.html(200, layout(ctx, body))
+        },
+        .None => vena.Response.html(404, layout(ctx, not_found_body())),
+    }
+}
+
+priv fn not_found_body() -> str {
+    "<article class=\"article\"><p class=\"eyebrow\">404</p><h1>Page not found</h1><p class=\"lede\">That documentation page does not exist yet.</p><p><a class=\"button\" href=\"/\">Back to overview</a></p></article>"
+}
+
+priv fn not_found(ctx: vena.Context) -> str {
+    not_found_body()
+}
+
+priv fn score(page: Page, query: str) -> u64 {
+    if query.is_empty() { return 1 }
+    let total: u64 = 0
+    for term in query.split(" ") {
+        if term.is_empty() { continue }
+        if contains_ci(page.title, term) { total += 8 }
+        if contains_ci(page.keywords, term) { total += 5 }
+        if contains_ci(page.summary, term) { total += 3 }
+        if contains_ci(page.body, term) { total += 1 }
+    }
+    total
+}
+
+priv fn search_results(query: str) -> Vec<Page> {
+    let out: Vec<Page> = []
+    let wanted: u64 = 40
+    while wanted > 0 {
+        for page in pages() {
+            if score(page, query) == wanted { out.push(page.clone()) }
+        }
+        wanted -= 1
+    }
+    out
+}
+
+priv fn search_page(ctx: vena.Context) -> vena.Response {
+    let query: str = ctx.query("q") ?? ""
+    let results: Vec<Page> = search_results(query)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<article class=\"article\"><p class=\"eyebrow\">Search</p>")
+    if query.is_empty() {
+        out.push_str("<h1>All documentation</h1><p class=\"lede\">Browse every topic, or search for routing, Postgres, LiveView, TLS, deployment, and more.</p>")
+    } else {
+        out.push_str("<h1>Results for “${vena.esc(query)}”</h1>")
+        out.push_str("<p class=\"meta\">${results.len()} result(s)</p>")
+    }
+    if results.is_empty() {
+        out.push_str("<div class=\"callout\">No matches. Try a shorter term such as <a href=\"/search?q=postgres\">postgres</a> or <a href=\"/search?q=liveview\">liveview</a>.</div>")
+    }
+    for page in results {
+        out.push_str("<section class=\"result\"><p class=\"meta\">${vena.esc(page.section)}</p>")
+        out.push_str("<h2><a href=\"/docs/${page.slug}\">${vena.esc(page.title)}</a></h2>")
+        out.push_str("<p>${vena.esc(page.summary)}</p></section>")
+    }
+    out.push_str("</article>")
+    vena.Response.html(200, layout(ctx, out.to_str() ?? ""))
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34 { out.push_str("\\\"") }
+        else if b == 92 { out.push_str("\\\\") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b == 9 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn health(ctx: vena.Context) -> vena.Response {
+    vena.Response.raw_json(200, "{\"ok\":true,\"framework\":\"vena\",\"site\":\"docs\",\"version\":\"0.3.0\"}")
+}
+
+priv fn search_api(ctx: vena.Context) -> vena.Response {
+    let query: str = ctx.query("q") ?? ""
+    let results: Vec<Page> = search_results(query)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"query\":\"${json_escape(query)}\",\"results\":[")
+    let first: bool = true
+    for page in results {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("{\"slug\":\"${json_escape(page.slug)}\",\"title\":\"${json_escape(page.title)}\",\"section\":\"${json_escape(page.section)}\",\"summary\":\"${json_escape(page.summary)}\",\"url\":\"/docs/${page.slug}\"}")
+    }
+    out.push_str("]}")
+    vena.Response.raw_json(200, out.to_str() ?? "")
+}
+
+pub fn build_app() -> vena.App {
+    let app = vena.App.new()
+    app.with_layout(layout)
+    app.with_not_found(not_found)
+    app.after(vena.security_headers)
+    app.page("/", home)
+    app.get("/docs/{slug}", topic)
+    app.get("/search", search_page)
+    app.add_doc(.Get, "/api/health", "Docs site health", health)
+    app.add_doc(.Get, "/api/search", "Search documentation", search_api)
+    move app
+}
+
+pub layer DocsApp(): vena.AppFactory {
+    fn build() -> vena.App {
+        build_app()
+    }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir(path)? } catch { _ => () }
+}
+
+priv fn ensure_parent(file: str) needs { std.sys.Fs } {
+    let parts: Vec<str> = file.split("/")
+    let current: str = if file.starts_with("/") { "" } else { "" }
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if !parts[i].is_empty() {
+            if current.is_empty() && file.starts_with("/") {
+                current = "/${parts[i]}"
+            } else if current.is_empty() {
+                current = parts[i].clone()
+            } else {
+                current = "${current}/${parts[i]}"
+            }
+            ensure_dir(current)
+        }
+        i += 1
+    }
+}
+
+priv fn prerender(dist: str, public_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let app = build_app()
+    let paths: Vec<str> = ["/", "/search"]
+    for page in pages() {
+        paths.push("/docs/${page.slug}")
+    }
+    let rendered: Vec<(str, str)> = app.prerender(paths)
+    app.close()
+    ensure_dir(dist)
+    for pair in rendered {
+        let file: str = "${dist}/${vena.static_file_name(pair.0)}"
+        ensure_parent(file)
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(pair.1))?
+        std.sys.Stdio.write_out("prerendered ${pair.0} -> ${file}\n")?
+    }
+    ensure_dir("${dist}/public")
+    for name in ["style.css", "search.js", "logo-dark.svg", "logo-mark.svg"] {
+        let from: str = "${public_dir}/${name}"
+        let to: str = "${dist}/public/${name}"
+        try {
+            let _ = std.sys.Fs.copy_file(from, to)?
+            std.sys.Stdio.write_out("copied ${from} -> ${to}\n")?
+        } catch { _ => std.sys.Stdio.eprintln("warning: could not copy ${from}") }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, DocsApp() } {
+        let public_dir: str = std.sys.Env.var("PUBLIC_DIR") ?? "public"
+        let prerender_flag: str = std.sys.Env.var("PRERENDER") ?? ""
+        if prerender_flag == "1" {
+            let dist: str = std.sys.Env.var("DIST_DIR") ?? "dist"
+            prerender(dist, public_dir)?
+        } else {
+            let port_text: str = std.sys.Env.var("PORT") ?? "3000"
+            let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
+            vena_http.serve(vena_http.ServeConfig {
+                port,
+                workers: 8,
+                static_dir: public_dir,
+                static_prefix: "/public/",
+            })?
+        }
+    }
+}

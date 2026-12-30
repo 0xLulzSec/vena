@@ -3,9 +3,9 @@ Package {
     version: "0.1.0"
     entry: "app.main"
     ffi: Ffi {}
-    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "vena", source: .Path { path: "../vena" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
-        Dep { name: "vena_http", source: .Path { path: "../vena-http" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true }
+        Dep { name: "vena_http", source: .Path { path: "../vena-http" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
     ]
 }

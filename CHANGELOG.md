@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Documentation site (`docs/`): Vena serving its own docs — landing, 11 topics, server-side search + JSON API, SSG prerender.
+- BENCHMARK.md: identical-endpoint measurements vs FastAPI and Express.
+- vena-http tail-latency fix: connections return to the worker queue after every request (round-robin), idle keep-alive no longer pins workers, single write per response, `ServeConfig.access_log`.
+
 ## v0.3.0 — roadmap complete
 
 - HTTP/2 adapter `vena-http2`: h2c prior-knowledge and HTTPS ALPN

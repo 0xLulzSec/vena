@@ -11,6 +11,21 @@ pub struct ServeConfig {
     workers: u64 = 8,
     static_dir: str = "",
     static_prefix: str = "/public/",
+    // One stderr line per request. Turn off under load: the write is
+    // a syscall (and a stdio lock) on the hot path.
+    access_log: bool = true,
+}
+
+// One accepted connection plus its keep-alive state. Workers hand
+// this back to the queue after each request when other connections
+// are waiting, so a keep-alive connection never pins a worker for
+// its whole lifetime while queued connections starve (that pinning
+// was the p99 tail: first request on a queued connection waited for
+// a worker to finish up to 100 requests on another connection).
+priv struct ConnState {
+    fd: std.os.Fd,
+    buffer: str,
+    served: u64,
 }
 
 pub fn parse_method(text: str) -> Option<vena.Method> {
@@ -179,8 +194,11 @@ pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.
     let listener = std.os.tcp_listen(0, config.port, 128)?
     defer std.os.close_quiet(move listener)
     let workers: u64 = if config.workers == 0 { 1 } else { config.workers }
-    let queue = std.sync.Channel.new<std.os.Fd>(workers * 16)
-    defer std.sync.Channel.close_drain(move queue, { move conn => std.os.close_quiet(move conn) })
+    // Room for reconnect bursts: connections beyond the cap are
+    // refused at accept time, so keep the cap well above workers.
+    let queue_cap: u64 = if workers * 64 < 256 { 256 } else { workers * 64 }
+    let queue = std.sync.Channel.new<ConnState>(queue_cap)
+    defer std.sync.Channel.close_drain(move queue, { move state => close_state(move state) })
     std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (${workers} workers)")
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -193,11 +211,7 @@ pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.
         }
         while true {
             let conn = try { std.os.accept(listener)? } catch { _ => continue }
-            match move queue.send(move conn) {
-                .Ok(_) => (),
-                .Err(.Full { item }) => std.os.close_quiet(move item),
-                .Err(.Closed { item }) => std.os.close_quiet(move item),
-            }
+            enqueue_new(queue, move conn)
         }
         for task in move tasks {
             task.join_ok()
@@ -205,13 +219,13 @@ pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.
     }
 }
 
-priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn worker_loop(queue: std.sync.Channel<ConnState>, config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let app = vena.AppFactory.build()
     let running: bool = true
     while running {
-        let received: Option<std.os.Fd> = try { .Some(queue.recv()?) } catch { _ => .None }
+        let received: Option<ConnState> = try { .Some(queue.recv()?) } catch { _ => .None }
         match move received {
-            .Some(conn) => handle_conn(app, config, move conn),
+            .Some(state) => handle_conn(app, config, queue, true, move state),
             .None => running = false,
         }
     }
@@ -225,29 +239,114 @@ pub fn serve_app(app: vena.App, config: ServeConfig) needs { std.tasks.Tasks, st
     std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (sequential)")
     while true {
         let conn = try { std.os.accept(listener)? } catch { _ => continue }
-        handle_conn(app, config, move conn)
+        let state = ConnState { fd: move conn, buffer: "", served: 0 }
+        let idle = std.sync.Channel.new<ConnState>(1)
+        handle_conn(app, config, idle, false, move state)
+        std.sync.Channel.close_drain(move idle, { move queued => close_state(move queued) })
     }
 }
 
-priv fn handle_conn(app: vena.App, config: ServeConfig, move conn: std.os.Fd) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    defer std.os.close_quiet(move conn)
-    let buffer: str = ""
-    let served: u64 = 0
-    while served < 100 {
-        let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
-        if extracted is .None { return }
-        let req = extracted ?? return
-        if is_ws_upgrade(req) {
-            handle_ws(app, conn, req, buffer)
-            return
+// Serve one request on a connection (recursing for keep-alive in
+// sequential mode). In the worker pool (fair), hand the connection
+// back to the queue after each request instead of pinning this
+// worker for the connection's whole keep-alive lifetime; workers
+// pick connections up in FIFO order, so queued connections are
+// served round-robin rather than after up to 100 requests on
+// another connection. If the queue is full, stay inline —
+// fairness degrades, the connection is never dropped for it.
+priv fn handle_conn(app: vena.App, config: ServeConfig, queue: std.sync.Channel<ConnState>, fair: bool, move state: ConnState) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let conn = move state.fd
+    let buffer: str = state.buffer.clone()
+    let served: u64 = state.served
+    if served >= 100 {
+        std.os.close_quiet(move conn)
+        return
+    }
+    // Never block in recv on an idle keep-alive connection: the
+    // worker that just served it would recapture it from the queue
+    // and pin itself, and sequentially-arriving idle connections
+    // would pin every worker while a fresh connection starves in
+    // the queue. Poll briefly; if nothing arrives, hand the
+    // connection back and return to the queue. Poll returns
+    // immediately when data is ready, so loaded connections pay
+    // one syscall, not the timeout.
+    if fair && split_request(buffer) is .None && !wait_readable(conn, 10) {
+        let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+        match move requeue(queue, move back) {
+            .Some(state) => handle_conn(app, config, queue, fair, move state),
+            .None => (),
         }
-        let close_after: bool = wants_close(req)
-        let head_only: bool = req.method == .Head
-        let resp: vena.Response = dispatch(app, config, move req)
+        return
+    }
+    let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
+    if extracted is .None {
+        std.os.close_quiet(move conn)
+        return
+    }
+    let req = extracted ?? {
+        std.os.close_quiet(move conn)
+        return
+    }
+    if is_ws_upgrade(req) {
+        handle_ws(app, conn, req, buffer)
+        std.os.close_quiet(move conn)
+        return
+    }
+    let close_after: bool = wants_close(req)
+    let head_only: bool = req.method == .Head
+    let resp: vena.Response = dispatch(app, config, move req)
+    if config.access_log {
         std.sys.Stdio.eprintln("${resp.status} ${resp.body_len()}b")
-        let ok: bool = write_response(conn, resp, !close_after, head_only)
-        if !ok || close_after { return }
-        served += 1
+    }
+    let ok: bool = write_response(conn, resp, !close_after, head_only)
+    served += 1
+    if !ok || close_after || served >= 100 {
+        std.os.close_quiet(move conn)
+        return
+    }
+    // Recursion depth is bounded by the 100-request keep-alive cap.
+    let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+    if queue.len() > 0 {
+        match move requeue(queue, move back) {
+            .Some(state) => handle_conn(app, config, queue, fair, move state),
+            .None => (),
+        }
+    } else {
+        handle_conn(app, config, queue, fair, move back)
+    }
+}
+
+priv fn wait_readable(conn: std.os.Fd, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch_fd(std.os.Fd.borrow(conn), std.os.POLLIN)
+    let ready: i32 = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)? } catch { _ => return true }
+    ready > 0
+}
+
+priv fn close_state(move state: ConnState) needs { std.os.Libc } {
+    std.os.close_quiet(move state.fd)
+}
+
+// Queue a freshly accepted connection; close it when the queue is
+// full (backpressure: excess connections are refused, not parked).
+priv fn enqueue_new(queue: std.sync.Channel<ConnState>, move conn: std.os.Fd) needs { std.os.Libc } {
+    let state = ConnState { fd: move conn, buffer: "", served: 0 }
+    match move requeue(queue, move state) {
+        .Some(full) => close_state(move full),
+        .None => (),
+    }
+}
+
+// Hand a connection back to the worker queue. Returns the state
+// when the queue is full (caller keeps serving inline), .None when
+// queued or when the queue is closed (fd closed here).
+priv fn requeue(queue: std.sync.Channel<ConnState>, move state: ConnState) -> Option<ConnState> needs { std.os.Libc } {
+    match move queue.try_send(move state) {
+        .Ok(_) => .None,
+        .Err(.Full { item }) => .Some(move item),
+        .Err(.Closed { item }) => {
+            close_state(move item)
+            .None
+        }
     }
 }
 
@@ -283,13 +382,21 @@ priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<vena.Request> n
 }
 
 priv fn write_response(conn: std.os.Fd, resp: vena.Response, keep_alive: bool, head_only: bool) -> bool needs { std.os.Libc } {
-    let head: str = render_head(resp, keep_alive)
-    let _ = try { std.os.write_all(conn, std.bytes.of_str(head))? } catch { _ => return false }
-    if head_only { return true }
+    // Head and body in ONE write: two small writes trip Nagle +
+    // delayed ACK and stall the body ~40 ms on a share of requests.
+    if head_only {
+        let head: str = render_head(resp, keep_alive)
+        let _ = try { std.os.write_all(conn, std.bytes.of_str(head))? } catch { _ => return false }
+        return true
+    }
     if resp.bytes.len() > 0 {
-        let _ = try { std.os.write_all(conn, resp.bytes)? } catch { _ => return false }
-    } else if !resp.body.is_empty() {
-        let _ = try { std.os.write_all(conn, std.bytes.of_str(resp.body))? } catch { _ => return false }
+        let out: Vec<u8> = std.bytes.of_str(render_head(resp, keep_alive))
+        for byte in resp.bytes {
+            out.push(byte)
+        }
+        let _ = try { std.os.write_all(conn, out)? } catch { _ => return false }
+    } else {
+        let _ = try { std.os.write_all(conn, std.bytes.of_str(render_response(resp, keep_alive)))? } catch { _ => return false }
     }
     true
 }

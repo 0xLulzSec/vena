@@ -18,7 +18,7 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **75/75 green**
+> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **81/81 green**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
 > example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
@@ -1229,6 +1229,10 @@ verified:
 8. SQLite persistence via DB actor (vendored amalgamation)
 9. WebSockets (pure-Blood SHA-1, frame codec, route handlers)
 10. Security defaults (headers, CORS, preflight fix)
+
+## Benchmark
+
+Identical endpoints, 32 keep-alive connections, median of 3×10s (see [BENCHMARK.md](BENCHMARK.md) for method and caveats): Vena ~6,300 req/s on `GET /api/health` after the tail-latency fix (p99 ~52 ms with a threaded Python load generator on a shared VM), ~2.2–3.5× single-worker FastAPI, lower p50 and ~9× less RSS than Express (17.7 MB vs 158 MB), while Express leads raw GET throughput. The docs site in `docs/` is Vena serving its own documentation.
 
 ## Known limits and roadmap
 

@@ -1,0 +1,474 @@
+namespace docs
+
+// Documentation content is data, not files read at runtime. That keeps the
+// docs binary self-contained apart from public/ assets and lets the same
+// page list drive navigation, search, and SSG prerendering.
+
+pub struct Page {
+    slug: str,
+    title: str,
+    section: str,
+    summary: str,
+    keywords: str,
+    body: str,
+}
+
+pub fn pages() -> Vec<Page> {
+    [
+        Page {
+            slug: "quick-start",
+            title: "Quick start",
+            section: "Start",
+            summary: "Install Blood, run the example, scaffold an app, and ship one native binary.",
+            keywords: "install scaffold vena new gen dev build example hello binary",
+            body: r#"
+<p class="lede">Vena is a full-stack framework in pure Blood. Pages, APIs, data, auth, realtime, and the server compile into one native executable—no Node, PHP, or Python runtime.</p>
+<h2>Prerequisites</h2>
+<ul>
+<li>Blood <code>0.0.28</code> on your <code>PATH</code>. Blood is pre-alpha upstream, so expect API movement.</li>
+<li>A C compiler toolchain for <code>blood build</code>, especially when an app uses the vendored SQLite amalgamation.</li>
+</ul>
+<h2>Run the example</h2>
+<pre><code>./scripts/fetch-sqlite.sh   # once, checksum-verified
+blood build example.main -o /tmp/vena-example
+PORT=3000 DB_PATH=example.db /tmp/vena-example
+curl http://127.0.0.1:3000/api/health
+curl http://127.0.0.1:3000/api/notes</code></pre>
+<p>The example exercises SSR, dynamic pages, validation, SQLite persistence, sessions, queues, SSE, WebSockets, OpenAPI, static assets, and an admin page.</p>
+<h2>Scaffold your own app</h2>
+<pre><code>blood build vena_cli.main -o /tmp/vena
+/tmp/vena new my-app
+/tmp/vena gen my-app
+/tmp/vena dev app.main my-app
+/tmp/vena build app.main my-app dist/app</code></pre>
+<p>Add the scaffold to the root <code>workspace.blood</code> members when using path dependencies. Apps can also fetch Vena as a git-tagged Blood package; see <a href="/docs/deployment">Deployment</a>.</p>
+<h2>Hello, Vena</h2>
+<pre><code>namespace app
+
+pub fn page(ctx: vena.Context) -&gt; str {
+    "&lt;h1&gt;Hello from Vena&lt;/h1&gt;"
+}</code></pre>
+<pre><code>let app = vena.App.new()
+app.with_layout(layout)
+app.page("/", home)
+app.page("/users/{id}", user)
+app.get("/api/health", health)
+app.post("/api/notes", create_note)
+app.ws("/ws/echo", echo_ws)</code></pre>
+<div class="callout"><strong>Design rule:</strong> handlers are plain functions. Dependencies travel as data in <code>vena.Context</code>; each server worker builds its own <code>App</code> through the shareable <code>AppFactory</code> service.</div>
+"#,
+        },
+        Page {
+            slug: "routing",
+            title: "Routing, pages & layouts",
+            section: "Build",
+            summary: "Declarative routes, file-based routing, typed params, SSR layouts, middleware, mounts, and SSG.",
+            keywords: "router param catch-all file routing layout middleware mount prerender ssg 404 405",
+            body: r#"
+<p class="lede">Use explicit registration for control, or the Next.js-style <code>app/</code> convention and let <code>vena gen</code> write the registration code.</p>
+<h2>Declarative routes</h2>
+<pre><code>app.page("/", home)
+app.page("/users/{id}", user)              // ctx.param("id")
+app.page("/docs/{slug...}", docs)          // catch-all
+app.get("/api/notes", list_notes)
+app.post("/api/notes", create_note)
+app.delete("/api/notes/{id}", delete_note)
+app.mount("/admin", admin_app)</code></pre>
+<ul>
+<li>API routes match before pages; pages render on GET and HEAD.</li>
+<li>A known path with the wrong method returns <code>405</code> plus an <code>Allow</code> header.</li>
+<li><code>OPTIONS</code> runs before-middleware for CORS preflight, then returns 204 if not short-circuited.</li>
+<li>Unknown paths use your not-found page or a JSON 404.</li>
+</ul>
+<h2>File-based routing</h2>
+<table>
+<tr><th>File</th><th>Pattern</th></tr>
+<tr><td><code>app/page.blood</code></td><td><code>/</code></td></tr>
+<tr><td><code>app/users/[id]/page.blood</code></td><td><code>/users/{id}</code></td></tr>
+<tr><td><code>app/users/[id:int]/page.blood</code></td><td><code>/users/{id}</code> plus a typed accessor</td></tr>
+<tr><td><code>app/docs/[...slug]/page.blood</code></td><td><code>/docs/{slug...}</code></td></tr>
+<tr><td><code>app/(marketing)/about/page.blood</code></td><td><code>/about</code></td></tr>
+<tr><td><code>app/api/users/route.blood</code></td><td><code>/api/users</code></td></tr>
+</table>
+<p>A <code>route.blood</code> may export per-method handlers (<code>get</code>, <code>post</code>, <code>put</code>, <code>patch</code>, <code>delete</code>); other methods return 405. A legacy <code>handler</code> export registers GET+POST. Typed folders such as <code>[id:int]</code> generate accessors returning <code>Option&lt;i64&gt;</code>; parse failure is <code>.None</code>, not a trap.</p>
+<h2>Pages and layouts</h2>
+<pre><code>priv fn layout(ctx: vena.Context, move children: str) -&gt; str {
+    "&lt;html&gt;&lt;body&gt;&lt;nav&gt;Vena&lt;/nav&gt;${children}&lt;/body&gt;&lt;/html&gt;"
+}
+
+priv fn user(ctx: vena.Context) -&gt; str {
+    let id: str = ctx.param("id") ?? "?"
+    "&lt;h1&gt;User ${vena.esc(id)}&lt;/h1&gt;"
+}</code></pre>
+<p>Always escape untrusted interpolation with <code>vena.esc</code>. Template components are available when string pages stop scaling; see <a href="/docs/batteries">Admin, templates, islands &amp; images</a>.</p>
+<h2>Middleware</h2>
+<pre><code>app.before(require_key)              // .Some(response) short-circuits
+app.after(stamp)                     // rewrite every response
+app.after(vena.security_headers)
+app.before(vena.cors_preflight)
+app.after(vena.cors_headers)</code></pre>
+<p>After-hooks also run for short-circuited responses, so security and CORS headers are not skipped.</p>
+<h2>Static generation</h2>
+<pre><code>let pages: Vec&lt;(str, str)&gt; = app.prerender(["/", "/about", "/users/42"])
+vena.static_file_name("/")       // "index.html"
+vena.static_file_name("/about")  // "about/index.html"</code></pre>
+<p>This documentation site uses that API: set <code>PRERENDER=1</code> and the same binary writes its pages to <code>dist/</code>.</p>
+"#,
+        },
+        Page {
+            slug: "api-openapi",
+            title: "APIs, validation & OpenAPI",
+            section: "Build",
+            summary: "Typed JSON handlers, Laravel-style validation bags, generated OpenAPI 3.1, and a docs page.",
+            keywords: "json api validation validator 422 openapi docs response context body_json",
+            body: r#"
+<p class="lede">FastAPI-style typed JSON without a runtime schema layer: Blood structs derive <code>std.Json</code>, and the compiler owns the shape.</p>
+<h2>Typed handlers</h2>
+<pre><code>@derive(std.Json)
+priv struct NoteInput { title: str, done: bool = false }
+
+@derive(std.Json)
+priv struct Note { id: i64, title: str, done: bool }
+
+priv fn create_note(ctx: vena.Context) -&gt; vena.Response {
+    let input = try { ctx.body_json&lt;NoteInput&gt;()? }
+        catch { _ =&gt; NoteInput { title: "", done: false } }
+    vena.json(201, Note { id: 1, title: input.title, done: input.done })
+}</code></pre>
+<p>Malformed JSON fails as the typed error <code>std.json.Bad</code>. Turning it into an empty input lets validation produce a consistent 422.</p>
+<h2>Context and responses</h2>
+<pre><code>ctx.param("id")       ctx.query("q")       ctx.header("x-key")
+ctx.cookie("vena_session")
+ctx.body()            ctx.body_json&lt;T&gt;()
+
+vena.Response.text(200, "plain")
+vena.Response.html(200, "&lt;h1&gt;hi&lt;/h1&gt;")
+vena.Response.raw_json(200, "{\"ok\":true}")
+vena.json(201, note)
+vena.Response.error(404, "not found")
+vena.Response.redirect("/login")
+vena.Response.bytes(200, "image/png", bytes)
+vena.Response.sse(events)
+resp.with_header("x-powered-by", "vena")
+resp.with_cookie("vena_session", token, 86400)</code></pre>
+<h2>Validation</h2>
+<pre><code>let v = vena.Validator.new()
+v.required("title", input.title)
+v.min_len("title", input.title, 3)
+v.max_len("title", input.title, 120)
+v.email("email", input.email)
+v.integer("age", input.age)
+if !v.ok() { return v.error_response() }</code></pre>
+<pre><code>{"errors":{"title":"title must be at least 3 characters"}}</code></pre>
+<p>Rules today: <code>required</code>, <code>min_len</code>, <code>max_len</code>, <code>email</code>, and <code>integer</code>. Custom rules can push <code>(field, message)</code> pairs into the same error bag.</p>
+<h2>OpenAPI</h2>
+<pre><code>app.add_doc(.Get, "/api/notes", "List notes", list_notes)
+app.add_doc(.Post, "/api/notes", "Create note", create_note)
+
+let spec: str = app.openapi("My API", "1.0.0")
+let page: str = app.docs_page("My API", "1.0.0")</code></pre>
+<p>The generated OpenAPI 3.1 document groups paths by pattern and includes methods, summaries, and HTML page endpoints. Request/response schemas derived from handler types are not generated yet.</p>
+"#,
+        },
+        Page {
+            slug: "database",
+            title: "Database, SQLite, Postgres & pools",
+            section: "Data",
+            summary: "Schema builder, migrations, bound-parameter queries, DB actors, reader pools, and Postgres TLS.",
+            keywords: "database sqlite postgres pool actor migration schema query scram sslmode dns wal",
+            body: r#"
+<p class="lede">One handler-facing data API, three engines: in-memory for tests, SQLite for single-binary apps, and Postgres when the database is a service.</p>
+<h2>Schema and migrations</h2>
+<pre><code>let notes = vena.Table.new("notes")
+notes.id()
+notes.text("title")
+notes.integer("views")
+notes.real("rating")
+notes.boolean("done")
+notes.unique_text("slug")
+notes.nullable_text("bio")
+notes.timestamps()
+
+let migration = vena.Migration.create_table("create_notes", notes)</code></pre>
+<p>Column kinds are text, integer, real, and boolean, with primary, unique, nullable, and default options. SQLite tracks applied migrations and skips repeats.</p>
+<h2>Bound parameters everywhere</h2>
+<pre><code>let q = vena.Query.new("notes")
+q.where_eq("done", .Bool(false))
+q.where_op("id", "&gt;", .Int(10))
+q.order("id")
+q.limit(20)
+let built = q.to_sql()
+// ("select * from notes where done = ? and id &gt; ? order by id limit 20",
+//  [Bool(false), Int(10)])</code></pre>
+<p>Values are never interpolated into SQL. Injection payloads are stored as inert text; that behavior is tested.</p>
+<h2>The DB actor</h2>
+<p>Stored Blood handlers cannot call FFI or ambient services, so a dedicated actor thread owns each connection. Handlers exchange <code>DbRequest</code>/<code>DbReply</code> data over a bounded channel—the Phoenix actor model applied to the database.</p>
+<pre><code>let id: i64 = ctx.sqlite_insert("notes",
+    [("title", .Text(input.title.clone())), ("done", .Bool(input.done))])
+let row = ctx.sqlite_find("notes", id)
+let rows = ctx.sqlite_all("notes")
+ctx.sqlite_update("notes", id, [("done", .Bool(true))])
+ctx.sqlite_delete("notes", id)</code></pre>
+<p>The in-memory driver mirrors the same shape as <code>ctx.db_insert</code>, <code>db_find</code>, <code>db_all</code>, <code>db_where</code>, <code>db_update</code>, <code>db_delete</code>, and <code>db_count</code>.</p>
+<h2>SQLite</h2>
+<p><code>vena-sqlite</code> vendors the public-domain SQLite amalgamation and compiles it into your binary. WAL mode, foreign keys, and a five-second busy timeout are enabled on open. Fetch the amalgamation once with <code>./scripts/fetch-sqlite.sh</code>; it is checksum-verified.</p>
+<h2>Postgres</h2>
+<p><code>vena-postgres</code> is a pure-Blood wire-protocol driver: trust, cleartext, MD5, and SCRAM-SHA-256 auth; extended queries with bound parameters; hostname DNS; and <code>sslmode</code> <code>disable</code>/<code>prefer</code>/<code>require</code> with CA verification. It sits behind the same DB actor protocol, so handlers do not change when only the actor does.</p>
+<h2>Reader pools</h2>
+<pre><code>vena_sqlite.run_pool(requests, path, readers)
+vena_postgres.run_pool(requests, config, readers)</code></pre>
+<p>Reads round-robin to reader actors; writes go to the writer. SQLite readers use WAL with <code>query_only</code>. Pools do not yet health-check or reconnect automatically, and Postgres is IPv4-first.</p>
+"#,
+        },
+        Page {
+            slug: "auth-security",
+            title: "Auth, sessions & security",
+            section: "Data",
+            summary: "Server-side sessions, expiry and rotation, argon2id, CSRF, rate limiting, headers, and queues.",
+            keywords: "auth session cookie argon2 csrf rate limit security headers cors queue jobs retry persistent",
+            body: r#"
+<p class="lede">Django/Laravel-style defaults, expressed as explicit middleware and data in <code>Context</code>.</p>
+<h2>Sessions</h2>
+<pre><code>priv fn login(ctx: vena.Context) -&gt; vena.Response {
+    let token: str = ctx.create_session(user_id, "app-secret")
+    vena.Response.raw_json(200, "{\"ok\":true}")
+        .with_cookie("vena_session", token, 86400)
+}
+
+priv fn me(ctx: vena.Context) -&gt; vena.Response {
+    match ctx.session_user() {
+        .Some(user_id) =&gt; vena.Response.raw_json(200, "{\"user_id\":${user_id}}"),
+        .None =&gt; vena.Response.error(401, "not logged in"),
+    }
+}</code></pre>
+<p>Sessions are server-side and shared across workers. Cookies are HttpOnly with SameSite=Lax. Use <code>sessions_open_with_ttl</code> for expiry and <code>ctx.rotate_session(secret)</code> after login or privilege changes; the old token dies and CSRF material rotates with it.</p>
+<h2>Passwords</h2>
+<pre><code>let hash: str = vena.hash_password(password, salt)
+let ok: bool = vena.verify_password(password, salt, hash)</code></pre>
+<div class="callout"><strong>Honest caveat:</strong> Blood cryptography is pre-alpha and unaudited upstream. Treat password storage and TLS as experimental until that changes.</div>
+<h2>CSRF and rate limiting</h2>
+<pre><code>let security = vena.security_open(vena.SecurityConfig {
+    csrf_secret: secret,
+    csrf_exempt: ["/api/"],
+    rate_limit: 100,
+    rate_window: 60,
+})
+app.with_security(security.share())
+app.before(vena.csrf_protect)
+app.before(vena.rate_limit)</code></pre>
+<p>Mutating requests need an <code>x-csrf-token</code> header or <code>_csrf</code> form field. Comparison is constant-time. Rate limiting is a fixed window per client key and returns <code>429</code> with <code>Retry-After</code>. Adapters stamp <code>ctx.now</code> on every request so expiry and windows use real time.</p>
+<h2>Headers, CORS, and static files</h2>
+<pre><code>app.after(vena.security_headers)
+app.before(vena.cors_preflight)
+app.after(vena.cors_headers)</code></pre>
+<p>Security headers include nosniff, frame denial, referrer policy, and a same-origin CSP. Static serving rejects <code>..</code> and <code>.</code> traversal segments.</p>
+<h2>Queues</h2>
+<pre><code>ctx.enqueue("note-created", "{\"id\":42}")
+ctx.enqueue_delayed("send-email", payload, 60, 5)</code></pre>
+<p>Queues support delays, exponential-backoff retries, and dead-lettering. <code>queue_persist_open(path)</code> adds an append-only event log that survives restarts with at-least-once delivery.</p>
+"#,
+        },
+        Page {
+            slug: "realtime",
+            title: "Channels, LiveView & cluster",
+            section: "Realtime",
+            summary: "SSE, WebSockets, topic broadcast, presence, LiveView patches, forms, and cross-process fan-out.",
+            keywords: "websocket sse channels presence liveview cluster broadcast realtime patch form input",
+            body: r#"
+<p class="lede">Phoenix-style realtime on Vena's transport-agnostic core: request/reply sockets, topic channels, presence, and server-rendered LiveView.</p>
+<h2>WebSockets</h2>
+<pre><code>priv fn echo_ws(ctx: vena.Context, message: str) -&gt; str {
+    "echo:${message} (notes=${ctx.sqlite_count(\"notes\")})"
+}
+
+app.ws("/ws/echo", echo_ws)</code></pre>
+<p>The adapter performs the RFC 6455 upgrade with a pure-Blood SHA-1 accept key, decodes masked frames, answers ping with pong, and gives handlers the full context.</p>
+<h2>Channels and presence</h2>
+<pre><code>app.with_channels(vena.channels_open())
+
+// From any HTTP or WebSocket handler:
+ctx.publish("room:1", "hello")
+let users: Vec&lt;str&gt; = ctx.presence("room:1")</code></pre>
+<p>Clients join with <code>join:&lt;topic&gt;</code>, track presence with <code>track:&lt;topic&gt;|&lt;who&gt;</code>, or auto-join through <code>?topic=room:1&amp;who=alice</code>. Broadcast and presence envelopes are JSON text frames.</p>
+<h2>LiveView</h2>
+<pre><code>app.live("/live", render_notes)
+app.live_events("/live", render_notes, on_event)</code></pre>
+<p>LiveView re-renders on the server and pushes patches over <code>/__vena/live</code>. Nodes with ids diff individually, preserving focus, scroll, and inputs elsewhere. Whole-mount fallback covers added/removed nodes. Clicks use <code>data-vena-event</code>; forms use <code>data-vena-submit</code>; inputs use debounced <code>data-vena-input</code>.</p>
+<h2>Cluster fan-out</h2>
+<pre><code>vena.cluster_enable(channels, "node-a")
+vena.cluster_peer_sync(channels, "10.0.0.2", 19177)
+vena.cluster_peer_serve_once(channels, 19177)</code></pre>
+<p>Peer sync carries broadcast frames and presence snapshots over TCP with message-id deduplication and anti-loop rules. It is one-shot per connection, IPv4/localhost oriented, and the peer port has no auth or TLS—run it only on a private network. Presence can go stale if a node dies without leaving; heartbeat/TTL is roadmap work.</p>
+<h2>Server-Sent Events</h2>
+<pre><code>vena.Response.sse([
+    "{\"type\":\"hello\"}",
+    "{\"type\":\"notes\",\"count\":42}",
+])</code></pre>
+<p>SSE is batch-formatted today. Long-lived streaming push is still roadmap work; channels and LiveView cover interactive push now.</p>
+"#,
+        },
+        Page {
+            slug: "transports",
+            title: "HTTP, HTTP/2 & TLS",
+            section: "Realtime",
+            summary: "Concurrent HTTP/1.1, static assets, in-binary HTTPS, h2c, and ALPN HTTP/2.",
+            keywords: "http http2 h2c tls https alpn server workers keep-alive static vena-http vena-tls vena-http2",
+            body: r#"
+<p class="lede">The core is <code>Request -&gt; Response</code>. Adapters own sockets, workers, TLS, and wire formats.</p>
+<h2>HTTP/1.1</h2>
+<pre><code>vena_http.serve(vena_http.ServeConfig {
+    port: 3000,
+    workers: 8,
+    static_dir: "public",
+    static_prefix: "/public/",
+})?</code></pre>
+<ul>
+<li>Each worker builds its own app through <code>AppFactory</code>; shared state is cloned in as handles.</li>
+<li>Keep-alive, pipelining, HEAD, a 1 MiB request cap, and bounded connection queues.</li>
+<li>Static assets get content types, cache headers, binary-safe bodies, and traversal protection.</li>
+<li>A hung connection occupies one worker while others keep serving.</li>
+</ul>
+<h2>HTTPS in the binary</h2>
+<p><code>vena-tls</code> serves the same app over TLS 1.3 through Blood's <code>tls.awslc</code>: ALPN <code>http/1.1</code>, keep-alive, HEAD, and static assets. A real leaf-plus-chain certificate is required; a lone self-signed certificate is rejected. WebSocket-over-TLS is not wired yet.</p>
+<h2>HTTP/2</h2>
+<pre><code>vena_http2.serve_h2c(vena_http2.H2Config2 { port: 3000, workers: 8 })?
+
+vena_http2.serve_h2_tls(vena_http2.H2Config2 {
+    port: 3443, workers: 8,
+    cert_path: "cert.pem", key_path: "key.pem",
+    server_names: ["example.com"],
+})?</code></pre>
+<p>Both h2c prior-knowledge and HTTPS ALPN <code>h2</code> are verified live, including a CA-checked curl. The adapter is buffered: whole bodies in memory, no streaming responses, server push, WebSocket-over-h2, or h2c Upgrade. An ALPN peer that negotiates HTTP/1.1 is closed; use <code>vena-tls</code> for HTTP/1.1 HTTPS.</p>
+<div class="callout"><strong>Production shape:</strong> Blood TLS is pre-alpha and unaudited upstream. In-binary TLS is available and tested, but a reverse proxy remains the conservative choice.</div>
+"#,
+        },
+        Page {
+            slug: "cli",
+            title: "The vena CLI",
+            section: "Build",
+            summary: "Scaffold, generate routes, watch-restart in development, and compile one native binary.",
+            keywords: "cli vena new gen dev build scaffold codegen watch restart",
+            body: r#"
+<p class="lede">The CLI is itself a Blood program, in the same spirit as Laravel Artisan and Rails generators.</p>
+<pre><code>vena — full-stack framework in pure Blood
+
+  vena new &lt;name&gt;          scaffold a new app
+  vena gen [dir]           scan app/** and generate routes.gen.blood
+  vena dev [entry] [dir]   run the app, restart on .blood changes
+  vena build [entry] [dir] [out]  compile to one native binary</code></pre>
+<h2><code>vena new</code></h2>
+<p>Scaffolds <code>package.blood</code>, <code>main.blood</code>, a root layout, a home page, a health route, and static CSS. Add the app to <code>workspace.blood</code> when using path dependencies.</p>
+<h2><code>vena gen</code></h2>
+<p>Scans <code>app/**/*.blood</code>, prints the route table, and writes <code>routes.gen.blood</code>. It understands route groups, catch-alls, per-method route exports, and typed params such as <code>[id:int]</code>.</p>
+<h2><code>vena dev</code></h2>
+<p>Spawns <code>blood run</code>, polls <code>.blood</code> fingerprints every 500 ms, and restarts on change. If the app exits, dev waits for the next change instead of crash-looping. Signals to <code>vena dev</code> kill the child process group; SIGKILL cannot be caught by any supervisor.</p>
+<h2><code>vena build</code></h2>
+<pre><code>vena build app.main my-app dist/app
+PORT=3000 ./dist/app</code></pre>
+<p>The output is one native executable. Apps without SQLite are roughly half a megabyte; the full example with SQLite is about 2 MB.</p>
+"#,
+        },
+        Page {
+            slug: "interop",
+            title: "Working with other frameworks",
+            section: "Build",
+            summary: "JS/TS client, typed client generation, frontend adapters, and backend integration over open protocols.",
+            keywords: "interop next react vue svelte angular client typescript openapi frontend backend",
+            body: r#"
+<p class="lede">Vena adapts ideas from other frameworks and works beside them through HTTP/JSON, OpenAPI, WebSocket, SSE, and shared data files.</p>
+<h2>JavaScript and TypeScript</h2>
+<p><code>@vena/client</code> is a zero-dependency ESM client with typed definitions: REST verbs, structured <code>VenaError</code> failures, WebSocket helpers, SSE helpers, and credentialed requests by default.</p>
+<pre><code>import { createClient } from "@vena/client";
+
+const vena = createClient({ baseUrl: "http://127.0.0.1:3000" });
+const notes = await vena.get("/api/notes");
+await vena.post("/api/notes", { title: "hello vena" });</code></pre>
+<h2>Generated clients</h2>
+<p><code>clients/gen-client.mjs</code> reads an OpenAPI URL or file and generates a typed TypeScript client with one function per route.</p>
+<h2>Frontend adapters</h2>
+<ul>
+<li><strong>Next.js</strong> — server fetch helper and a catch-all proxy that forwards cookies.</li>
+<li><strong>React</strong> — <code>useVena</code> hook.</li>
+<li><strong>Vue/Nuxt</strong> — composable.</li>
+<li><strong>Svelte/SvelteKit</strong> — store.</li>
+<li><strong>Angular</strong> — <code>VenaService</code> returning Observables.</li>
+</ul>
+<p>Adapters are intentionally thin and are not yet published as official npm packages.</p>
+<h2>Other backends</h2>
+<p>Laravel, Rails, Django, FastAPI, Phoenix, and Nest can integrate over the generated OpenAPI document, JSON APIs, WebSocket/SSE channels, or the shared SQLite file. There is no GraphQL, gRPC, or OAuth/SSO layer yet.</p>
+"#,
+        },
+        Page {
+            slug: "batteries",
+            title: "Admin, templates, islands & images",
+            section: "Build",
+            summary: "Multi-model admin CRUD, escaped template components, partial hydration, and image variants.",
+            keywords: "admin template components islands image resize thumbnail srcset stb crud",
+            body: r#"
+<p class="lede">Django-style batteries without leaving Blood: generated admin, function components, islands, and image optimization.</p>
+<h2>Multi-model admin</h2>
+<pre><code>let admin = vena.admin_new([notes, users])
+admin.page_size(10)
+admin.guard(my_auth_guard)
+app.mount("/admin", admin.app_db())</code></pre>
+<p>The admin index lists models with row counts. Each model gets list, detail, create, edit, and delete pages; pagination; substring search; and form validation with 422 re-rendering, per-field errors, preserved values, and unique-column checks. The guard hook runs on every admin route, including POST.</p>
+<p>Search and pagination currently load rows through the actor protocol in memory—right for admin surfaces, not a substitute for indexed queries on huge tables.</p>
+<h2>Template components</h2>
+<pre><code>vena.el("article", [("class", "card")], children)
+vena.el_text("h2", [], title)
+vena.when(is_admin, admin_panel)
+vena.each(notes, render_note)</code></pre>
+<p>Components are Blood functions returning <code>vena.Html</code>. Text and attributes escape by default; raw HTML is explicit. Slots are parameters, conditionals and lists are helpers, and the compiler checks the composition. There is no <code>{{ }}</code> template language.</p>
+<h2>Islands</h2>
+<pre><code>vena.island("counter", "{\"start\":3}", fallback_html)
+vena.island_lazy("chart", props_json, fallback_html)
+vena.island_wasm("editor", "/public/editor.wasm", props_json, fallback_html)</code></pre>
+<p>Only island components hydrate. The loader supports a JS/TS registry, lazy hydration through IntersectionObserver, and WASM instantiation. Islands hydrate JS/TS components today; the placeholder and loader API is WASM-ready.</p>
+<h2>Images</h2>
+<pre><code>vena_image.info(bytes)
+vena_image.resize(bytes, 800, 600, .Jpeg, 82)
+vena_image.resize_width(bytes, 800, .Png, 90)
+vena_image.thumbnail(bytes, 320, 320, .Jpeg, 82)
+vena_image.variants(bytes, [320, 640, 1280], .Jpeg, 82)</code></pre>
+<p><code>vena-image</code> uses public-domain stb headers for decode, resize, and encode. Input includes PNG, JPEG, GIF first frame, BMP, WebP, TGA, PSD, HDR, and PNM; output is PNG, JPEG, or BMP. There is no WebP/AVIF encode, EXIF orientation handling, or disk variant cache yet. The <code>/img?w=&amp;h=&amp;fmt=&amp;q=</code> helper emits immutable cache headers.</p>
+"#,
+        },
+        Page {
+            slug: "deployment",
+            title: "Deployment",
+            section: "Ship",
+            summary: "Copy one binary, set environment variables, choose TLS shape, back up state, and prerender docs.",
+            keywords: "deploy deployment binary docker reverse proxy tls backup prerender dist environment port",
+            body: r#"
+<p class="lede">Deployment is copying a file. There is no runtime to install and no dependency tree to ship.</p>
+<h2>Build and run</h2>
+<pre><code>vena build app.main my-app dist/app
+PORT=3000 DB_PATH=/data/app.db ./dist/app</code></pre>
+<p>Static assets are served by the app itself. The SQLite file plus its <code>-wal</code> and <code>-shm</code> companions are state; back them up like any database file, preferably with SQLite-aware snapshots.</p>
+<h2>Fetch Vena as a package</h2>
+<pre><code>blood pkg add github:0xLulzSec/vena@v0.3.0 --path vena --name vena --caps Clock,Fs,Net
+blood pkg add github:0xLulzSec/vena@v0.3.0 --path vena-http --name vena_http \
+  --caps Clock,Env,Fs,Net,Stdio --allow-ffi</code></pre>
+<p>Capability grants are explicit. Core <code>vena</code> needs Clock, Fs, and Net for cluster sockets and persistent queue files; adapters ask only for what they use.</p>
+<h2>TLS shape</h2>
+<ul>
+<li><strong>Reverse proxy</strong> — the conservative production shape while Blood TLS is pre-alpha and unaudited.</li>
+<li><strong><code>vena-tls</code></strong> — TLS 1.3 HTTP/1.1 in the binary.</li>
+<li><strong><code>vena-http2</code></strong> — HTTPS ALPN <code>h2</code>, or h2c behind a trusted proxy.</li>
+</ul>
+<h2>Prerender this site</h2>
+<pre><code>blood build docs.main -o /tmp/vena-docs
+PRERENDER=1 PUBLIC_DIR=docs/public DIST_DIR=docs/dist /tmp/vena-docs</code></pre>
+<p>The binary writes every documentation page through <code>App.prerender</code>, copies <code>public/</code> assets, and exits. Serve <code>docs/dist</code> from any static host, or run the binary directly:</p>
+<pre><code>PORT=3000 PUBLIC_DIR=docs/public /tmp/vena-docs</code></pre>
+<h2>Before exposing an app</h2>
+<ul>
+<li>Put auth in front of admin surfaces; use the admin guard hook.</li>
+<li>Enable CSRF for cookie-authenticated mutations and rate-limit public endpoints.</li>
+<li>Keep cluster peer ports on private networks only.</li>
+<li>Remember the honest caveat: Blood, its crypto, and its TLS are pre-alpha upstream.</li>
+</ul>
+"#,
+        },
+    ]
+}

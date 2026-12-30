@@ -1,0 +1,46 @@
+namespace docs
+
+test "landing renders in layout with logo and search" {
+    let app = build_app()
+    let resp = app.handle(move vena.Request.new(.Get, "/"))
+    assert resp.status == 200
+    assert resp.body.contains("/public/logo-dark.svg")
+    assert resp.body.contains("action=\"/search\"")
+    assert resp.body.contains("one native binary")
+    app.close()
+}
+
+test "topic page renders with sidebar and pager" {
+    let app = build_app()
+    let resp = app.handle(move vena.Request.new(.Get, "/docs/database"))
+    assert resp.status == 200
+    assert resp.body.contains("Database, SQLite, Postgres")
+    assert resp.body.contains("SCRAM-SHA-256")
+    assert resp.body.contains("class=\"active\" href=\"/docs/database\"")
+    app.close()
+}
+
+test "unknown topic is a real 404" {
+    let app = build_app()
+    let resp = app.handle(move vena.Request.new(.Get, "/docs/nope"))
+    assert resp.status == 404
+    assert resp.body.contains("Page not found")
+    app.close()
+}
+
+test "search finds topics case-insensitively" {
+    let app = build_app()
+    let resp = app.handle(move vena.Request.new(.Get, "/search?q=LIVEVIEW"))
+    assert resp.status == 200
+    assert resp.body.contains("/docs/realtime")
+    assert resp.body.contains("Channels, LiveView")
+    app.close()
+}
+
+test "search api returns json results" {
+    let app = build_app()
+    let resp = app.handle(move vena.Request.new(.Get, "/api/search?q=postgres%20tls"))
+    assert resp.status == 200
+    assert resp.body.contains("\"slug\":\"database\"")
+    app.close()
+}
