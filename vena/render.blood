@@ -1,0 +1,18 @@
+namespace vena
+
+// Static generation (SSG), Next.js style: prerender page paths to HTML
+// at build time. Returns (path, html) pairs to write to dist/.
+pub fn App.prerender(app: App, paths: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for path in paths {
+        let resp = app.handle(move Request.new(.Get, path))
+        out.push((path.clone(), resp.body.clone()))
+    }
+    out
+}
+
+pub fn static_file_name(path: str) -> str {
+    if path == "/" { return "index.html" }
+    let trimmed: str = path[1..path.len()].clone()
+    "${trimmed}/index.html"
+}

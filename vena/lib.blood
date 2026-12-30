@@ -1,0 +1,577 @@
+namespace vena
+
+// Vena — a full-stack web framework in pure Blood, in the spirit of Next.js.
+// Pages render HTML on the server, route handlers serve APIs, layouts wrap
+// pages, and file conventions map app/**/page.blood to URLs.
+// The core is transport-agnostic: Request in, Response out. A server
+// adapter feeds it real sockets.
+//
+// Design rules proven against Blood 0.0.27 ownership: stored handler
+// fns cannot capture and cannot carry ambient services, so dependencies
+// (db, sessions) travel as data inside Context, borrowed by handlers
+// and released by the framework after each request.
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post, Put, Patch, Delete, Head, Options }
+
+pub fn Method.name(m: Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+    }
+}
+
+pub struct Request {
+    method: Method,
+    path: str,
+    query: Vec<(str, str)> = [],
+    headers: Vec<(str, str)> = [],
+    body: str = "",
+    http_version: str = "1.1",
+}
+
+pub fn Request.new(method: Method, target: str) -> Request {
+    let parts = target.split("?")
+    let path: str = if parts.len() > 0 { parts[0].clone() } else { "/".clone() }
+    let query: Vec<(str, str)> = []
+    if parts.len() > 1 {
+        for pair in parts[1].split("&") {
+            if pair.is_empty() { continue }
+            let kv = pair.split("=")
+            let key: str = kv[0].clone()
+            let value: str = if kv.len() > 1 { decode(kv[1]) } else { "".clone() }
+            query.push((key, value))
+        }
+    }
+    Request { method, path, query, headers: [], body: "", http_version: "1.1" }
+}
+
+priv fn decode(value: str) -> str {
+    try {
+        let out: str = ""
+        std.url.decode_component(value, mut out)?
+        out
+    } catch { _ => value.clone() }
+}
+
+pub struct Context {
+    request: Request,
+    params: Vec<(str, str)> = [],
+    db: Option<std.sync.Shared<std.sync.Mutex<MemoryDb>>> = .None,
+    sessions: Option<std.sync.Shared<std.sync.Mutex<SessionStore>>> = .None,
+    queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = .None,
+    db_actor: Option<std.sync.Sink<DbRequest>> = .None,
+}
+
+priv fn close_ctx(move ctx: Context) {
+    let Context { request, params, db, sessions, queue, db_actor } = move ctx
+    match move db {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    match move sessions {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    match move queue {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    match move db_actor {
+        .Some(sink) => std.sync.Sink.release(move sink),
+        .None => (),
+    }
+}
+
+pub fn Context.param(c: Context, name: str) -> Option<str> {
+    lookup(c.params, name)
+}
+
+pub fn Context.query(c: Context, name: str) -> Option<str> {
+    lookup(c.request.query, name)
+}
+
+pub fn Context.header(c: Context, name: str) -> Option<str> {
+    for pair in c.request.headers {
+        if std.text.eq_ignore_ascii_case(pair.0, name) {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn Context.body(c: Context) -> str {
+    c.request.body.clone()
+}
+
+pub fn Context.body_json<T: std.Json>(c: Context) -> T fails { std.json.Bad } {
+    std.json.decode<T>(c.request.body)?
+}
+
+priv fn lookup(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in pairs {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub struct Response {
+    status: u16,
+    content_type: str,
+    headers: Vec<(str, str)> = [],
+    body: str,
+    bytes: Vec<u8> = [],
+}
+
+pub fn Response.bytes(status: u16, content_type: str, bytes: Vec<u8>) -> Response {
+    Response { status, content_type: content_type.clone(), headers: [], body: "", bytes: bytes.clone() }
+}
+
+pub fn Response.body_len(r: Response) -> u64 {
+    if r.bytes.len() > 0 { r.bytes.len() } else { r.body.len() }
+}
+
+pub fn Response.text(status: u16, body: str) -> Response {
+    Response { status, content_type: "text/plain; charset=utf-8", headers: [], body: body.clone(), bytes: [] }
+}
+
+pub fn Response.html(status: u16, body: str) -> Response {
+    Response { status, content_type: "text/html; charset=utf-8", headers: [], body: body.clone(), bytes: [] }
+}
+
+pub fn Response.raw_json(status: u16, body: str) -> Response {
+    Response { status, content_type: "application/json", headers: [], body: body.clone(), bytes: [] }
+}
+
+pub fn json<T: std.Json>(status: u16, value: T) -> Response {
+    Response.raw_json(status, std.json.encode<T>(value))
+}
+
+pub fn Response.error(status: u16, message: str) -> Response {
+    let body: str = "{\"error\":${std.json.encode<str>(message)}}"
+    Response.raw_json(status, body)
+}
+
+pub fn Response.redirect(location: str) -> Response {
+    let resp = Response.text(307, "")
+    resp.with_header("Location", location)
+}
+
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
+    r.headers.push((name.clone(), value.clone()))
+    move r
+}
+
+// HTML escaping for interpolating untrusted text into pages.
+pub fn esc(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 38 { out.push_str("&amp;") }
+        else if b == 60 { out.push_str("&lt;") }
+        else if b == 62 { out.push_str("&gt;") }
+        else if b == 34 { out.push_str("&quot;") }
+        else if b == 39 { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+pub struct Route {
+    method: Method,
+    pattern: str,
+    handler: fn(Context) -> Response,
+    summary: str = "",
+}
+
+pub struct PageRoute {
+    pattern: str,
+    page: fn(Context) -> str,
+}
+
+pub struct WsRoute {
+    pattern: str,
+    handler: fn(Context, str) -> str,
+}
+
+pub struct App {
+    routes: Vec<Route> = [],
+    pages: Vec<PageRoute> = [],
+    ws_routes: Vec<WsRoute> = [],
+    befores: Vec<fn(Context) -> Option<Response>> = [],
+    afters: Vec<fn(Context, move Response) -> Response> = [],
+    layout: Option<fn(Context, move str) -> str> = .None,
+    not_found_page: Option<fn(Context) -> str> = .None,
+    db: Option<std.sync.Shared<std.sync.Mutex<MemoryDb>>> = .None,
+    sessions: Option<std.sync.Shared<std.sync.Mutex<SessionStore>>> = .None,
+    queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = .None,
+    db_actor: Option<std.sync.Sink<DbRequest>> = .None,
+}
+
+pub fn App.with_db(mut app: App, move db: std.sync.Shared<std.sync.Mutex<MemoryDb>>) {
+    let old = move app.db
+    match move old {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    app.db = .Some(db)
+}
+
+pub fn App.with_sessions(mut app: App, move sessions: std.sync.Shared<std.sync.Mutex<SessionStore>>) {
+    let old = move app.sessions
+    match move old {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    app.sessions = .Some(sessions)
+}
+
+// App holds shared db/session handles, so it is linear: owners close it.
+pub fn App.with_queue(mut app: App, move queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) {
+    let old = move app.queue
+    match move old {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    app.queue = .Some(queue)
+}
+
+pub fn App.with_db_actor(mut app: App, move sink: std.sync.Sink<DbRequest>) {
+    let old = move app.db_actor
+    match move old {
+        .Some(old_sink) => std.sync.Sink.release(move old_sink),
+        .None => (),
+    }
+    app.db_actor = .Some(sink)
+}
+
+pub fn App.close(move app: App) {
+    let App { db, sessions, queue, db_actor, .. } = move app
+    match move db {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    match move sessions {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    match move queue {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    match move db_actor {
+        .Some(sink) => std.sync.Sink.release(move sink),
+        .None => (),
+    }
+}
+
+priv fn make_ctx(app: App, move request: Request, params: Vec<(str, str)>) -> Context {
+    let db: Option<std.sync.Shared<std.sync.Mutex<MemoryDb>>> = match app.db {
+        .Some(handle) => .Some(handle.share()),
+        .None => .None,
+    }
+    let sessions: Option<std.sync.Shared<std.sync.Mutex<SessionStore>>> = match app.sessions {
+        .Some(handle) => .Some(handle.share()),
+        .None => .None,
+    }
+    let queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = match app.queue {
+        .Some(handle) => .Some(handle.share()),
+        .None => .None,
+    }
+    let db_actor: Option<std.sync.Sink<DbRequest>> = match app.db_actor {
+        .Some(sink) => .Some(std.sync.Sink.share(sink)),
+        .None => .None,
+    }
+    Context { request: move request, params: params.clone(), db, sessions, queue, db_actor }
+}
+
+pub fn App.new() -> App {
+    App { routes: [], pages: [], ws_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None }
+}
+
+// API route handlers, Next.js route.ts style.
+pub fn App.add(mut app: App, method: Method, pattern: str, handler: fn(Context) -> Response) {
+    app.routes.push(Route { method, pattern: pattern.clone(), handler, summary: "" })
+}
+
+pub fn App.add_doc(mut app: App, method: Method, pattern: str, summary: str, handler: fn(Context) -> Response) {
+    app.routes.push(Route { method, pattern: pattern.clone(), handler, summary: summary.clone() })
+}
+
+pub fn App.get(mut app: App, pattern: str, handler: fn(Context) -> Response) { app.add(.Get, pattern, handler) }
+pub fn App.post(mut app: App, pattern: str, handler: fn(Context) -> Response) { app.add(.Post, pattern, handler) }
+pub fn App.put(mut app: App, pattern: str, handler: fn(Context) -> Response) { app.add(.Put, pattern, handler) }
+pub fn App.patch(mut app: App, pattern: str, handler: fn(Context) -> Response) { app.add(.Patch, pattern, handler) }
+pub fn App.delete(mut app: App, pattern: str, handler: fn(Context) -> Response) { app.add(.Delete, pattern, handler) }
+
+// Server-rendered pages, Next.js page.tsx style.
+pub fn App.page(mut app: App, pattern: str, page: fn(Context) -> str) {
+    app.pages.push(PageRoute { pattern: pattern.clone(), page })
+}
+
+pub fn App.ws(mut app: App, pattern: str, handler: fn(Context, str) -> str) {
+    app.ws_routes.push(WsRoute { pattern: pattern.clone(), handler })
+}
+
+pub fn App.ws_reply(app: App, move request: Request, message: str) -> Option<str> {
+    let i: u64 = 0
+    while i < app.ws_routes.len() {
+        let route = app.ws_routes[i].clone()
+        let params = match_pattern(route.pattern, request.path)
+        if params is .Some(found) {
+            let ctx = make_ctx(app, move request.clone(), found.clone())
+            let handler: fn(Context, str) -> str = route.handler
+            let reply: str = handler(ctx, message).clone()
+            close_ctx(move ctx)
+            return .Some(reply)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn App.with_layout(mut app: App, layout: fn(Context, move str) -> str) {
+    app.layout = .Some(layout)
+}
+
+pub fn App.with_not_found(mut app: App, page: fn(Context) -> str) {
+    app.not_found_page = .Some(page)
+}
+
+// Middleware: before may short-circuit, after may rewrite the response.
+pub fn App.before(mut app: App, hook: fn(Context) -> Option<Response>) {
+    app.befores.push(hook)
+}
+
+pub fn App.after(mut app: App, hook: fn(Context, move Response) -> Response) {
+    app.afters.push(hook)
+}
+
+pub fn App.mount(mut app: App, prefix: str, sub: App) {
+    let i: u64 = 0
+    while i < sub.routes.len() {
+        let route = sub.routes[i].clone()
+        let handler: fn(Context) -> Response = route.handler
+        app.routes.push(Route { method: route.method, pattern: join_path(prefix, route.pattern), handler, summary: route.summary.clone() })
+        i += 1
+    }
+    let j: u64 = 0
+    while j < sub.pages.len() {
+        let page_route = sub.pages[j].clone()
+        let page: fn(Context) -> str = page_route.page
+        app.pages.push(PageRoute { pattern: join_path(prefix, page_route.pattern), page })
+        j += 1
+    }
+}
+
+priv fn join_path(prefix: str, pattern: str) -> str {
+    if prefix == "/" { return pattern.clone() }
+    if pattern == "/" { return prefix.clone() }
+    "${prefix}${pattern}"
+}
+
+pub fn App.handle(app: App, move request: Request) -> Response {
+    let allowed: Vec<str> = []
+    let i: u64 = 0
+    while i < app.routes.len() {
+        let route = app.routes[i].clone()
+        let params = match_pattern(route.pattern, request.path)
+        if params is .Some(found) {
+            if route.method != request.method {
+                allowed.push(route.method.name())
+            } else {
+                let ctx = make_ctx(app, move request.clone(), found.clone())
+                let handler: fn(Context) -> Response = route.handler
+                let early = run_befores(app, ctx)
+                let resp: Response = match early {
+                    .Some(resp) => resp.clone(),
+                    .None => handler(ctx).clone(),
+                }
+                let out: Response = run_afters(app, ctx, move resp).clone()
+                close_ctx(move ctx)
+                return move out
+            }
+        }
+        i += 1
+    }
+    if request.method == .Get {
+        let j: u64 = 0
+        while j < app.pages.len() {
+            let page_route = app.pages[j].clone()
+            let params = match_pattern(page_route.pattern, request.path)
+            if params is .Some(found) {
+                let ctx = make_ctx(app, move request.clone(), found.clone())
+                let page: fn(Context) -> str = page_route.page
+                let early = run_befores(app, ctx)
+                if early is .Some(resp) {
+                    let out: Response = run_afters(app, ctx, move resp.clone()).clone()
+                    close_ctx(move ctx)
+                    return move out
+                }
+                let body: str = page(ctx).clone()
+                let wrapped: str = match app.layout {
+                    .Some(layout) => layout(ctx, move body).clone(),
+                    .None => body.clone(),
+                }
+                let out: Response = run_afters(app, ctx, move Response.html(200, wrapped)).clone()
+                close_ctx(move ctx)
+                return move out
+            }
+            j += 1
+        }
+    }
+    if request.method == .Options && allowed.len() > 0 {
+        let ctx = make_ctx(app, move request.clone(), [])
+        let early = run_befores(app, ctx)
+        let resp: Response = match early {
+            .Some(resp) => resp.clone(),
+            .None => Response.text(204, ""),
+        }
+        let out: Response = run_afters(app, ctx, move resp).clone()
+        close_ctx(move ctx)
+        return move out
+    }
+    if allowed.len() > 0 {
+        let allow: str = std.text.join(allowed, ", ")
+        let resp = Response.error(405, "method not allowed")
+        return resp.with_header("Allow", allow)
+    }
+    if app.not_found_page is .Some(page) {
+        let ctx = make_ctx(app, move request.clone(), [])
+            let early = run_befores(app, ctx)
+            if early is .Some(resp) {
+                let out: Response = run_afters(app, ctx, move resp.clone()).clone()
+                close_ctx(move ctx)
+                return move out
+            }
+            let body: str = page(ctx).clone()
+            let wrapped: str = match app.layout {
+                .Some(layout) => layout(ctx, move body).clone(),
+                .None => body.clone(),
+            }
+            let out: Response = run_afters(app, ctx, move Response.html(404, wrapped)).clone()
+            close_ctx(move ctx)
+            return move out
+    }
+    Response.error(404, "not found")
+}
+
+priv fn run_befores(app: App, ctx: Context) -> Option<Response> {
+    let i: u64 = 0
+    while i < app.befores.len() {
+        let hook: fn(Context) -> Option<Response> = app.befores[i]
+        let result = hook(ctx)
+        if result is .Some(resp) {
+            return .Some(resp.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn run_afters(app: App, ctx: Context, move resp: Response) -> Response {
+    let out = move resp
+    let i: u64 = 0
+    while i < app.afters.len() {
+        let hook: fn(Context, move Response) -> Response = app.afters[i]
+        let next: Response = hook(ctx, move out).clone()
+        out = move next
+        i += 1
+    }
+    move out
+}
+
+// Pattern segments: static, {param}, and a trailing {rest...} catch-all.
+priv fn match_pattern(pattern: str, path: str) -> Option<Vec<(str, str)>> {
+    let want = segments(pattern)
+    let got = segments(path)
+    let params: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < want.len() {
+        let w: str = want[i].clone()
+        if w.starts_with("{") && w.ends_with("...}") && w.len() > 5 {
+            if i + 1 != want.len() { return .None }
+            let name: str = w[1..w.len() - 4].clone()
+            let rest: Vec<str> = []
+            let k: u64 = i
+            while k < got.len() {
+                rest.push(decode(got[k].clone()))
+                k += 1
+            }
+            params.push((name, std.text.join(rest, "/")))
+            return .Some(params)
+        }
+        if i >= got.len() { return .None }
+        let g: str = got[i].clone()
+        if w.starts_with("{") && w.ends_with("}") && w.len() > 2 {
+            let name: str = w[1..w.len() - 1].clone()
+            params.push((name, decode(g)))
+        } else if w != g {
+            return .None
+        }
+        i += 1
+    }
+    if got.len() != want.len() { return .None }
+    .Some(params)
+}
+
+priv fn segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+// File-based routing convention, Next.js app-router style:
+//   app/page.blood                  -> /
+//   app/users/page.blood            -> /users
+//   app/users/[id]/page.blood       -> /users/{id}
+//   app/docs/[...slug]/page.blood   -> /docs/{slug...}
+//   app/api/users/route.blood       -> /api/users
+// Anything else (layout.blood, loading.blood, helpers) maps to .None.
+// A codegen step scans the tree and registers each page/route fn.
+pub fn file_route(path: str) -> Option<str> {
+    let parts = segments(path)
+    if parts.len() < 2 { return .None }
+    if parts[0] != "app" { return .None }
+    let last: str = parts[parts.len() - 1].clone()
+    if last != "page.blood" && last != "route.blood" { return .None }
+    let out: str = ""
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        let seg: str = parts[i].clone()
+        out.push("/")
+        if seg.starts_with("[...") && seg.ends_with("]") && seg.len() > 5 {
+            let name: str = seg[4..seg.len() - 1].clone()
+            out.push("{${name}...}")
+        } else if seg.starts_with("[") && seg.ends_with("]") && seg.len() > 2 {
+            let name: str = seg[1..seg.len() - 1].clone()
+            out.push("{${name}}")
+        } else if seg.starts_with("(") && seg.ends_with(")") {
+            // route group: organizes files, adds no URL segment
+            out = out[0..out.len() - 1].clone()
+        } else {
+            out.push(seg)
+        }
+        i += 1
+    }
+    if out.is_empty() { return .Some("/") }
+    .Some(out)
+}
+
+// App factory service: stored handler fns are not Portable in Blood, so an
+// App cannot cross threads. Each server worker builds its own App through
+// this shareable service instead — the app never crosses a thread boundary.
+// User code: `pub layer MyApp: vena.AppFactory { fn build() -> vena.App { ... } }`
+// then `provide { MyApp, std.tasks.PoolTasks, ... }` at the root.
+pub shareable service AppFactory {
+    fn build() -> App from {};
+}

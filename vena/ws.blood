@@ -1,0 +1,162 @@
+namespace vena
+
+// WebSocket support, Phoenix Channels style: pure-Blood SHA-1 for the
+// upgrade handshake (std has no SHA-1), frame codec, and message
+// handlers registered with app.ws(pattern, handler).
+
+priv fn rotl(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32 - n))
+}
+
+pub fn sha1_hex(input: str) -> str {
+    std.enc.hex_str(sha1(std.bytes.of_str(input)))
+}
+
+pub fn sha1(message: Vec<u8>) -> Vec<u8> {
+    let h0: u32 = 1732584193
+    let h1: u32 = 4023233417
+    let h2: u32 = 2562383102
+    let h3: u32 = 271733878
+    let h4: u32 = 3285377520
+    let data: Vec<u8> = message.clone()
+    let bit_len: u64 = message.len() * 8
+    data.push(128)
+    while data.len() % 64 != 56 {
+        data.push(0)
+    }
+    let i: u64 = 0
+    while i < 8 {
+        data.push(((bit_len >> (56 - i * 8)) & 255).to_u8())
+        i += 1
+    }
+    let chunk: u64 = 0
+    while chunk < data.len() {
+        let w: Vec<u32> = []
+        let t: u64 = 0
+        while t < 16 {
+            let at: u64 = chunk + t * 4
+            w.push((data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32())
+            t += 1
+        }
+        while t < 80 {
+            w.push(rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1))
+            t += 1
+        }
+        let a: u32 = h0
+        let b: u32 = h1
+        let c: u32 = h2
+        let d: u32 = h3
+        let e: u32 = h4
+        let j: u64 = 0
+        while j < 80 {
+            let f: u32 = 0
+            let k: u32 = 0
+            if j < 20 {
+                f = (b & c) | ((~b) & d)
+                k = 1518500249
+            } else if j < 40 {
+                f = b ^ c ^ d
+                k = 1859775393
+            } else if j < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 2400959708
+            } else {
+                f = b ^ c ^ d
+                k = 3395469782
+            }
+            let temp: u32 = rotl(a, 5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[j])
+            e = d
+            d = c
+            c = rotl(b, 30)
+            b = a
+            a = temp
+            j += 1
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        chunk += 64
+    }
+    let out: Vec<u8> = []
+    for h in [h0, h1, h2, h3, h4] {
+        out.push(((h >> 24) & 255).to_u8())
+        out.push(((h >> 16) & 255).to_u8())
+        out.push(((h >> 8) & 255).to_u8())
+        out.push((h & 255).to_u8())
+    }
+    out
+}
+
+pub fn ws_accept_key(key: str) -> str {
+    let digest: Vec<u8> = sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    std.enc.base64_str(digest, .Standard)
+}
+
+pub fn ws_encode_frame(opcode: u8, payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [128 | opcode]
+    if payload.len() < 126 {
+        out.push(payload.len().to_u8())
+    } else if payload.len() <= 65535 {
+        out.push(126)
+        out.push(((payload.len() >> 8) & 255).to_u8())
+        out.push((payload.len() & 255).to_u8())
+    } else {
+        out.push(127)
+        let i: u64 = 0
+        while i < 8 {
+            out.push(((payload.len() >> (56 - i * 8)) & 255).to_u8())
+            i += 1
+        }
+    }
+    for byte in payload {
+        out.push(byte)
+    }
+    out
+}
+
+pub fn ws_encode_text(payload: str) -> Vec<u8> {
+    ws_encode_frame(1, std.bytes.of_str(payload))
+}
+
+// Decode one client frame. Returns (opcode, payload, consumed_bytes).
+pub fn ws_decode_frame(data: Vec<u8>) -> Option<(u8, Vec<u8>, u64)> {
+    if data.len() < 2 { return .None }
+    let opcode: u8 = data[0] & 15
+    let masked: bool = (data[1] & 128) != 0
+    let len_code: u64 = (data[1] & 127).to_u64()
+    let offset: u64 = 2
+    let payload_len: u64 = len_code
+    if len_code == 126 {
+        if data.len() < 4 { return .None }
+        payload_len = (data[2].to_u64() << 8) | data[3].to_u64()
+        offset = 4
+    } else if len_code == 127 {
+        if data.len() < 10 { return .None }
+        payload_len = 0
+        let i: u64 = 0
+        while i < 8 {
+            payload_len = (payload_len << 8) | data[2 + i].to_u64()
+            i += 1
+        }
+        offset = 10
+    }
+    let mask: Vec<u8> = [0, 0, 0, 0]
+    if masked {
+        if data.len() < offset + 4 { return .None }
+        mask[0] = data[offset]
+        mask[1] = data[offset + 1]
+        mask[2] = data[offset + 2]
+        mask[3] = data[offset + 3]
+        offset += 4
+    }
+    if data.len() < offset + payload_len { return .None }
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < payload_len {
+        payload.push(data[offset + i] ^ mask[i % 4])
+        i += 1
+    }
+    .Some((opcode, payload, offset + payload_len))
+}

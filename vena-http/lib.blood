@@ -1,0 +1,361 @@
+namespace vena_http
+
+// HTTP/1.1 server adapter for Vena, written in pure Blood on std sockets.
+// Concurrent worker pool (each worker builds its own App through the
+// vena.AppFactory service, because stored handler fns cannot cross
+// threads), keep-alive connections, static assets, HEAD support.
+// Parse/render/static-path logic is pure and unit-tested.
+
+pub struct ServeConfig {
+    port: u16 = 3000,
+    workers: u64 = 8,
+    static_dir: str = "",
+    static_prefix: str = "/public/",
+}
+
+pub fn parse_method(text: str) -> Option<vena.Method> {
+    match text {
+        "GET" => .Some(.Get),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "PATCH" => .Some(.Patch),
+        "DELETE" => .Some(.Delete),
+        "HEAD" => .Some(.Head),
+        "OPTIONS" => .Some(.Options),
+        _ => .None,
+    }
+}
+
+pub fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        500 => "Internal Server Error",
+        _ => "Status",
+    }
+}
+
+pub fn split_head(raw: str) -> Option<(str, str)> {
+    let at = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    let head: str = raw[0..at].clone()
+    let body: str = raw[at + 4..raw.len()].clone()
+    .Some((head, body))
+}
+
+pub fn content_length(head: str) -> u64 {
+    for line in head.split("\r\n") {
+        let kv = line.split(":")
+        if kv.len() >= 2 && std.text.eq_ignore_ascii_case(kv[0].trim(), "content-length") {
+            return std.num.parse_u64(kv[1].trim()) ?? 0
+        }
+    }
+    0
+}
+
+pub fn parse_request(raw: str) -> Option<vena.Request> {
+    let parts = split_head(raw) ?? return .None
+    parse_head_body(parts.0, parts.1)
+}
+
+priv fn parse_head_body(head: str, body: str) -> Option<vena.Request> {
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return .None }
+    let method = parse_method(first[0]) ?? return .None
+    let req = vena.Request.new(method, first[1])
+    if first.len() >= 3 && first[2].starts_with("HTTP/") {
+        req.http_version = first[2][5..first[2].len()].clone()
+    }
+    let i: u64 = 1
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let at = try { line.find(":")? } catch { _ => line.len() }
+        if at < line.len() {
+            let name: str = line[0..at].trim().clone()
+            let value: str = line[at + 1..line.len()].trim().clone()
+            req.headers.push((name, value))
+        }
+        i += 1
+    }
+    req.body = body.clone()
+    .Some(req)
+}
+
+// Extract one complete request from a keep-alive buffer, returning the
+// leftover bytes (pipelining) alongside it.
+pub fn split_request(raw: str) -> Option<(vena.Request, str)> {
+    let parts = split_head(raw) ?? return .None
+    let need: u64 = content_length(parts.0)
+    if parts.1.len() < need { return .None }
+    let body: str = parts.1[0..need].clone()
+    let rest: str = parts.1[need..parts.1.len()].clone()
+    let req = parse_head_body(parts.0, body) ?? return .None
+    .Some((req, rest))
+}
+
+pub fn wants_close(req: vena.Request) -> bool {
+    for pair in req.headers {
+        if std.text.eq_ignore_ascii_case(pair.0, "connection") {
+            if std.text.eq_ignore_ascii_case(pair.1.trim(), "close") { return true }
+            if std.text.eq_ignore_ascii_case(pair.1.trim(), "keep-alive") { return false }
+        }
+    }
+    req.http_version == "1.0"
+}
+
+pub fn render_head(resp: vena.Response, keep_alive: bool) -> str {
+    let out: str = "HTTP/1.1 ${resp.status} ${reason(resp.status)}\r\n"
+    out.push("content-type: ${resp.content_type}\r\n")
+    out.push("content-length: ${resp.body_len()}\r\n")
+    for pair in resp.headers {
+        out.push("${pair.0}: ${pair.1}\r\n")
+    }
+    if keep_alive {
+        out.push("connection: keep-alive\r\n")
+    } else {
+        out.push("connection: close\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+pub fn render_response(resp: vena.Response, keep_alive: bool) -> str {
+    let out: str = render_head(resp, keep_alive)
+    out.push(resp.body)
+    out
+}
+
+pub fn content_type_for(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".json") { return "application/json" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") { return "image/jpeg" }
+    if path.ends_with(".gif") { return "image/gif" }
+    if path.ends_with(".webp") { return "image/webp" }
+    if path.ends_with(".ico") { return "image/x-icon" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    if path.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    if path.ends_with(".wasm") { return "application/wasm" }
+    "application/octet-stream"
+}
+
+// Map a URL under the static prefix to a file path, rejecting traversal.
+pub fn static_path(dir: str, prefix: str, url_path: str) -> Option<str> {
+    if dir.is_empty() { return .None }
+    if !url_path.starts_with(prefix) { return .None }
+    let rel: str = url_path[prefix.len()..url_path.len()].clone()
+    if rel.is_empty() { return .None }
+    for seg in rel.split("/") {
+        if seg == ".." || seg == "." { return .None }
+    }
+    .Some("${dir}/${rel}")
+}
+
+priv fn serve_static(config: ServeConfig, req: vena.Request) -> Option<vena.Response> needs { std.sys.Fs } {
+    let path = static_path(config.static_dir, config.static_prefix, req.path) ?? return .None
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .Some(vena.Response.error(404, "not found")) }
+    let resp = vena.Response.bytes(200, content_type_for(path), bytes)
+    .Some(resp.with_header("cache-control", "public, max-age=3600"))
+}
+
+pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let listener = std.os.tcp_listen(0, config.port, 128)?
+    defer std.os.close_quiet(move listener)
+    let workers: u64 = if config.workers == 0 { 1 } else { config.workers }
+    let queue = std.sync.Channel.new<std.os.Fd>(workers * 16)
+    defer std.sync.Channel.close_drain(move queue, { move conn => std.os.close_quiet(move conn) })
+    std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (${workers} workers)")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let i: u64 = 0
+        while i < workers {
+            tasks.push(fork {
+                worker_loop(queue, config.clone())
+            })
+            i += 1
+        }
+        while true {
+            let conn = try { std.os.accept(listener)? } catch { _ => continue }
+            match move queue.send(move conn) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => std.os.close_quiet(move item),
+                .Err(.Closed { item }) => std.os.close_quiet(move item),
+            }
+        }
+        for task in move tasks {
+            task.join_ok()
+        }
+    }
+}
+
+priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: ServeConfig) needs { vena.AppFactory, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let app = vena.AppFactory.build()
+    let running: bool = true
+    while running {
+        let received: Option<std.os.Fd> = try { .Some(queue.recv()?) } catch { _ => .None }
+        match move received {
+            .Some(conn) => handle_conn(app, config, move conn),
+            .None => running = false,
+        }
+    }
+    app.close()
+}
+
+// Sequential single-app server, handy for tests and tiny tools.
+pub fn serve_app(app: vena.App, config: ServeConfig) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let listener = std.os.tcp_listen(0, config.port, 128)?
+    defer std.os.close_quiet(move listener)
+    std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (sequential)")
+    while true {
+        let conn = try { std.os.accept(listener)? } catch { _ => continue }
+        handle_conn(app, config, move conn)
+    }
+}
+
+priv fn handle_conn(app: vena.App, config: ServeConfig, move conn: std.os.Fd) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    defer std.os.close_quiet(move conn)
+    let buffer: str = ""
+    let served: u64 = 0
+    while served < 100 {
+        let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
+        if extracted is .None { return }
+        let req = extracted ?? return
+        if is_ws_upgrade(req) {
+            handle_ws(app, conn, req, buffer)
+            return
+        }
+        let close_after: bool = wants_close(req)
+        let head_only: bool = req.method == .Head
+        let resp: vena.Response = dispatch(app, config, move req)
+        std.sys.Stdio.eprintln("${resp.status} ${resp.body_len()}b")
+        let ok: bool = write_response(conn, resp, !close_after, head_only)
+        if !ok || close_after { return }
+        served += 1
+    }
+}
+
+priv fn dispatch(app: vena.App, config: ServeConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs } {
+    if req.method == .Get || req.method == .Head {
+        let static_resp = serve_static(config, req)
+        if static_resp is .Some(resp) { return resp.clone() }
+    }
+    if req.method == .Head {
+        req.method = .Get
+    }
+    app.handle(move req)
+}
+
+priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<vena.Request> needs { std.sys.Net } fails { std.sys.IoError } {
+    while buffer.len() < 1048576 {
+        let split = split_request(buffer)
+        if split is .Some(parts) {
+            buffer = parts.1.clone()
+            return .Some(parts.0.clone())
+        }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n = std.sys.Net.recv(conn, mut chunk)?
+        if n == 0 {
+            if buffer.is_empty() { return .None }
+            let req = parse_request(buffer)
+            buffer = ""
+            return req
+        }
+        buffer.push(chunk.to_str() ?? "")
+    }
+    .None
+}
+
+priv fn write_response(conn: std.os.Fd, resp: vena.Response, keep_alive: bool, head_only: bool) -> bool needs { std.os.Libc } {
+    let head: str = render_head(resp, keep_alive)
+    let _ = try { std.os.write_all(conn, std.bytes.of_str(head))? } catch { _ => return false }
+    if head_only { return true }
+    if resp.bytes.len() > 0 {
+        let _ = try { std.os.write_all(conn, resp.bytes)? } catch { _ => return false }
+    } else if !resp.body.is_empty() {
+        let _ = try { std.os.write_all(conn, std.bytes.of_str(resp.body))? } catch { _ => return false }
+    }
+    true
+}
+
+priv fn is_ws_upgrade(req: vena.Request) -> bool {
+    let upgrade: str = req_header(req, "upgrade") ?? ""
+    std.text.eq_ignore_ascii_case(upgrade.trim(), "websocket")
+}
+
+priv fn req_header(req: vena.Request, name: str) -> Option<str> {
+    for pair in req.headers {
+        if std.text.eq_ignore_ascii_case(pair.0, name) {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn handle_ws(app: vena.App, conn: std.os.Fd, req: vena.Request, leftover: str) needs { std.os.Libc, std.sys.Net, std.sys.Stdio } {
+    let key: str = req_header(req, "sec-websocket-key") ?? ""
+    if key.is_empty() {
+        let resp = vena.Response.error(400, "missing sec-websocket-key")
+        let _ = write_response(conn, resp, false, false)
+        return
+    }
+    let accept: str = vena.ws_accept_key(key.trim())
+    let head: str = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n"
+    let _ = try { std.os.write_all(conn, std.bytes.of_str(head))? } catch { _ => return }
+    std.sys.Stdio.eprintln("101 websocket ${req.path}")
+    let buffer: Vec<u8> = std.bytes.of_str(leftover)
+    let open: bool = true
+    while open {
+        let decoded = vena.ws_decode_frame(buffer)
+        if decoded is .None {
+            let chunk = std.bytes.Bytes.with_capacity(16384)
+            let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
+            if n == 0 { return }
+            for byte in chunk.into_vec() {
+                buffer.push(byte)
+            }
+            continue
+        }
+        let frame = decoded ?? return
+        let rest: Vec<u8> = []
+        let i: u64 = frame.2
+        while i < buffer.len() {
+            rest.push(buffer[i])
+            i += 1
+        }
+        buffer = rest
+        match frame.0 {
+            1 => {
+                let message: str = std.bytes.to_str(frame.1) ?? ""
+                let reply: str = app.ws_reply(move req.clone(), message) ?? ""
+                if !reply.is_empty() {
+                    let _ = try { std.os.write_all(conn, vena.ws_encode_text(reply))? } catch { _ => return }
+                }
+            }
+            8 => {
+                let _ = try { std.os.write_all(conn, vena.ws_encode_frame(8, []))? } catch { _ => () }
+                open = false
+            }
+            9 => {
+                let _ = try { std.os.write_all(conn, vena.ws_encode_frame(10, frame.1))? } catch { _ => return }
+            }
+            _ => (),
+        }
+    }
+}

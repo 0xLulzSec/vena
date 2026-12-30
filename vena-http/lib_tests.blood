@@ -1,0 +1,84 @@
+namespace vena_http
+
+test "parse request line headers and body" {
+    let raw: str = "POST /api/notes?q=hi HTTP/1.1\r\nHost: localhost\r\nx-key: secret\r\ncontent-length: 2\r\n\r\n{}"
+    let req = parse_request(raw) ?? vena.Request.new(.Get, "/fallback")
+    assert req.method == .Post
+    assert req.path == "/api/notes"
+    assert req.body == "{}"
+    assert req.headers.len() == 3
+    assert req.query.len() == 1
+}
+
+test "parse rejects garbage" {
+    assert parse_request("hello") is .None
+    assert parse_request("FETCH / HTTP/1.1\r\n\r\n") is .None
+}
+
+test "content length reads header" {
+    assert content_length("POST / HTTP/1.1\r\nContent-Length: 42") == 42
+    assert content_length("GET / HTTP/1.1") == 0
+}
+
+test "render response wire format" {
+    let resp = vena.Response.html(200, "<h1>hi</h1>")
+    let wire: str = render_response(resp.with_header("x-powered-by", "vena"), false)
+    assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+    assert wire.contains("content-type: text/html; charset=utf-8\r\n")
+    assert wire.contains("content-length: 11\r\n")
+    assert wire.contains("x-powered-by: vena\r\n")
+    assert wire.ends_with("\r\n\r\n<h1>hi</h1>")
+}
+
+priv fn spike_page(ctx: vena.Context) -> str { "ok" }
+
+pub layer SpikeApp: vena.AppFactory {
+    fn build() -> vena.App {
+        let app = vena.App.new()
+        app.page("/", spike_page)
+        move app
+    }
+}
+
+test "spike factory per worker" {
+    provide { std.tasks.PoolTasks, SpikeApp } {
+        let ch = std.sync.Channel.new<u64>(4)
+        let _ = ch.send(move 41)
+        scope {
+            let worker = fork {
+                let n = ch.recv() ?? 0
+                let app = vena.AppFactory.build()
+                let resp = app.handle(move vena.Request.new(.Get, "/"))
+                let total: u64 = n + resp.status.to_u64()
+                app.close()
+                total
+            }
+            assert worker.join_ok() == 241
+        }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "split request keeps pipelined leftover" {
+    let raw: str = "POST /a HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}GET /b HTTP/1.1\r\n\r\n"
+    let first = split_request(raw) ?? (vena.Request.new(.Get, "/x"), "")
+    assert first.0.path == "/a"
+    assert first.0.body == "{}"
+    assert first.1.starts_with("GET /b")
+    assert split_request("GET / HTTP/1.1\r\n") is .None
+}
+
+test "keep-alive rules" {
+    assert wants_close(parse_request("GET / HTTP/1.1\r\n\r\n") ?? vena.Request.new(.Get, "/")) == false
+    assert wants_close(parse_request("GET / HTTP/1.0\r\n\r\n") ?? vena.Request.new(.Get, "/")) == true
+    assert wants_close(parse_request("GET / HTTP/1.1\r\nconnection: close\r\n\r\n") ?? vena.Request.new(.Get, "/")) == true
+}
+
+test "static path guards traversal" {
+    assert static_path("public", "/public/", "/public/style.css") == .Some("public/style.css")
+    assert static_path("public", "/public/", "/public/../secret") is .None
+    assert static_path("public", "/public/", "/other/style.css") is .None
+    assert static_path("", "/public/", "/public/style.css") is .None
+    assert content_type_for("a/b.css") == "text/css; charset=utf-8"
+    assert content_type_for("a/b.png") == "image/png"
+}

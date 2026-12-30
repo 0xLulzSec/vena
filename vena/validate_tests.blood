@@ -1,0 +1,84 @@
+namespace vena
+
+test "validator collects errors" {
+    let v = Validator.new()
+    v.required("title", "")
+    v.min_len("title", "hi", 3)
+    v.email("email", "not-an-email")
+    v.integer("age", "abc")
+    assert !v.ok()
+    assert v.errors.len() == 4
+    let resp = v.error_response()
+    assert resp.status == 422
+    assert resp.body.contains("\"title\":\"title is required\"")
+    let good = Validator.new()
+    good.required("title", "hello")
+    good.email("email", "a@b.co")
+    good.integer("age", "42")
+    assert good.ok()
+}
+
+priv fn doc_handler(ctx: Context) -> Response {
+    Response.text(200, "ok")
+}
+
+test "openapi generated from routes" {
+    let app = App.new()
+    app.add_doc(.Get, "/api/notes", "List notes", doc_handler)
+    app.page("/", doc_handler_page)
+    let spec: str = app.openapi("Demo", "1.0.0")
+    assert spec.contains("\"openapi\":\"3.1.0\"")
+    assert spec.contains("\"/api/notes\":{\"get\":{\"summary\":\"List notes\"")
+    assert spec.contains("\"/\":{\"get\"")
+    app.close()
+}
+
+priv fn doc_handler_page(ctx: Context) -> str {
+    "home"
+}
+
+test "sessions and password hashing" {
+    let store = sessions_open()
+    let token: str = session_create(store, 7, "test-secret")
+    assert token.len() == 64
+    assert session_user_id(store, token) == .Some(7)
+    assert session_delete(store, token)
+    assert session_user_id(store, token) is .None
+    std.sync.Shared.release_mutex(move store)
+    let hash: str = hash_password("correct horse", "salt-12345678")
+    assert hash.len() == 64
+    assert verify_password("correct horse", "salt-12345678", hash)
+    assert !verify_password("wrong", "salt-12345678", hash)
+}
+
+priv fn ctx_db_handler(ctx: Context) -> Response {
+    let id: i64 = ctx.db_insert("notes", [("title", .Text("from ctx")), ("done", .Bool(false))])
+    let row = ctx.db_find("notes", id) ?? Row { fields: [] }
+    Response.text(201, "${id}:${row.text("title")}:${ctx.db_count("notes")}")
+}
+
+test "ctx carries db handle" {
+    let app = App.new()
+    app.with_db(db_open())
+    app.post("/api/notes", ctx_db_handler)
+    let resp = app.handle(move Request.new(.Post, "/api/notes"))
+    assert resp.status == 201
+    assert resp.body == "1:from ctx:1"
+    let resp2 = app.handle(move Request.new(.Post, "/api/notes"))
+    assert resp2.body == "2:from ctx:2"
+    app.close()
+}
+
+test "security and cors hooks" {
+    let app = App.new()
+    app.before(cors_preflight)
+    app.after(security_headers)
+    app.after(cors_headers)
+    app.get("/api/x", doc_handler)
+    let resp = app.handle(move Request.new(.Get, "/api/x"))
+    assert resp.headers.contains(("x-content-type-options", "nosniff"))
+    assert resp.headers.contains(("access-control-allow-origin", "*"))
+    let pre = app.handle(move Request.new(.Options, "/api/x"))
+    assert pre.status == 204
+    app.close()
+}

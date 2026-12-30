@@ -1,0 +1,75 @@
+namespace vena
+
+// Queues & jobs, Laravel style: handlers enqueue named jobs with a
+// string payload (JSON by convention); a worker loop in the app's main
+// pops and processes them. The store is shared across workers.
+
+pub struct Job {
+    name: str,
+    payload: str,
+}
+
+pub struct QueueStore {
+    jobs: Vec<Job> = [],
+    done: u64 = 0,
+}
+
+pub fn queue_open() -> std.sync.Shared<std.sync.Mutex<QueueStore>> {
+    std.sync.Shared.new_mutex(QueueStore { jobs: [], done: 0 })
+}
+
+pub fn queue_push(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, name: str, payload: str) {
+    std.sync.Shared.with_mutex(queue, { mut store =>
+        store.jobs.push(Job { name: name.clone(), payload: payload.clone() })
+    })
+}
+
+pub fn queue_pop(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> Option<Job> {
+    std.sync.Shared.with_mutex(queue, { mut store =>
+        if store.jobs.is_empty() {
+            .None
+        } else {
+            let job: Job = store.jobs[0].clone()
+            let rest: Vec<Job> = []
+            let i: u64 = 1
+            while i < store.jobs.len() {
+                rest.push(store.jobs[i].clone())
+                i += 1
+            }
+            store.jobs = rest
+            store.done += 1
+            .Some(job)
+        }
+    })
+}
+
+pub fn queue_len(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> u64 {
+    std.sync.Shared.with_mutex(queue, { mut store => store.jobs.len() })
+}
+
+pub fn Context.enqueue(c: Context, name: str, payload: str) -> bool {
+    match c.queue {
+        .Some(queue) => {
+            queue_push(queue, name, payload)
+            true
+        }
+        .None => false,
+    }
+}
+
+// Server-Sent Events, Phoenix LiveView's transport cousin: format a
+// batch of events as an SSE response. Streaming push uses the same
+// wire format from a long-lived handler in the adapter.
+pub fn Response.sse(events: Vec<str>) -> Response {
+    let body: str = ""
+    for event in events {
+        body.push("data: ${event}\n\n")
+    }
+    let resp = Response.text(200, body)
+    resp.content_type = "text/event-stream"
+    resp.with_header("cache-control", "no-cache")
+}
+
+pub fn sse_event(name: str, data: str) -> str {
+    "event: ${name}\ndata: ${data}\n\n"
+}

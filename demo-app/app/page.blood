@@ -1,0 +1,5 @@
+namespace app
+
+pub fn page(ctx: vena.Context) -> str {
+    "<h1>Hello from demo-app</h1>"
+}

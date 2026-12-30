@@ -1,0 +1,5 @@
+namespace app
+
+pub fn layout(ctx: vena.Context, move children: str) -> str {
+    "<html><head><title>demo-app</title></head><body>${children}</body></html>"
+}

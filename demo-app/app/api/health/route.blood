@@ -1,0 +1,8 @@
+namespace app.api.health
+
+@derive(std.Json)
+priv struct Health { ok: bool }
+
+pub fn handler(ctx: vena.Context) -> vena.Response {
+    vena.json(200, Health { ok: true })
+}

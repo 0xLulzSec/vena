@@ -1,0 +1,202 @@
+namespace example
+
+priv fn home(ctx: vena.Context) -> str {
+    "<link rel=\"stylesheet\" href=\"/public/style.css\"><h1>Hello from Vena</h1><p>A full-stack framework in pure Blood. Try <a href=\"/docs\">/docs</a>.</p>"
+}
+
+priv fn user(ctx: vena.Context) -> str {
+    let id: str = ctx.param("id") ?? "?"
+    "<h1>User ${vena.esc(id)}</h1>"
+}
+
+priv fn layout(ctx: vena.Context, move children: str) -> str {
+    "<html><head><title>Vena</title></head><body><nav>Vena</nav>${children}</body></html>"
+}
+
+@derive(std.Json)
+priv struct Health { ok: bool, framework: str }
+
+priv fn health(ctx: vena.Context) -> vena.Response {
+    vena.json(200, Health { ok: true, framework: "vena" })
+}
+
+@derive(std.Json)
+priv struct Note { id: i64, title: str, done: bool }
+
+priv fn note_json(row: vena.Row) -> str {
+    std.json.encode<Note>(Note { id: row.int("id"), title: row.text("title"), done: row.bool("done") })
+}
+
+priv fn list_notes(ctx: vena.Context) -> vena.Response {
+    let parts: Vec<str> = []
+    for row in ctx.sqlite_all("notes") {
+        parts.push(note_json(row))
+    }
+    let joined: str = std.text.join(parts, ",")
+    vena.Response.raw_json(200, "[${joined}]")
+}
+
+@derive(std.Json)
+priv struct NoteInput { title: str, done: bool = false }
+
+priv fn create_note(ctx: vena.Context) -> vena.Response {
+    let input = try { ctx.body_json<NoteInput>()? } catch { _ => NoteInput { title: "", done: false } }
+    let v = vena.Validator.new()
+    v.required("title", input.title)
+    v.min_len("title", input.title, 3)
+    if !v.ok() { return v.error_response() }
+    let id: i64 = ctx.sqlite_insert("notes", [("title", .Text(input.title.clone())), ("done", .Bool(input.done))])
+    let _queued: bool = ctx.enqueue("note-created", "{\"id\":${id}}")
+    let row = ctx.sqlite_find("notes", id) ?? vena.Row { fields: [] }
+    vena.Response.raw_json(201, note_json(row))
+}
+
+priv fn get_note(ctx: vena.Context) -> vena.Response {
+    let id: i64 = std.num.parse_i64(ctx.param("id") ?? "0") ?? 0
+    match ctx.sqlite_find("notes", id) {
+        .Some(row) => vena.Response.raw_json(200, note_json(row)),
+        .None => vena.Response.error(404, "note not found"),
+    }
+}
+
+priv fn delete_note(ctx: vena.Context) -> vena.Response {
+    let id: i64 = std.num.parse_i64(ctx.param("id") ?? "0") ?? 0
+    if ctx.sqlite_delete("notes", id) {
+        vena.Response.raw_json(200, "{\"deleted\":true}")
+    } else {
+        vena.Response.error(404, "note not found")
+    }
+}
+
+priv fn openapi(ctx: vena.Context) -> vena.Response {
+    let app = build_app()
+    let spec: str = app.openapi("Vena Example", "1.0.0")
+    app.close()
+    vena.Response.raw_json(200, spec)
+}
+
+priv fn docs(ctx: vena.Context) -> str {
+    let app = build_app()
+    let page: str = app.docs_page("Vena Example", "1.0.0")
+    app.close()
+    page
+}
+
+@derive(std.Json)
+priv struct LoginInput { user_id: i64 }
+
+priv fn login(ctx: vena.Context) -> vena.Response {
+    let input = try { ctx.body_json<LoginInput>()? } catch { _ => LoginInput { user_id: 0 } }
+    if input.user_id <= 0 {
+        return vena.Response.error(422, "user_id required")
+    }
+    let token: str = ctx.create_session(input.user_id, "example-secret")
+    let resp = vena.Response.raw_json(200, "{\"ok\":true}")
+    resp.with_cookie("vena_session", token, 86400)
+}
+
+priv fn me(ctx: vena.Context) -> vena.Response {
+    match ctx.session_user() {
+        .Some(user_id) => vena.Response.raw_json(200, "{\"user_id\":${user_id}}"),
+        .None => vena.Response.error(401, "not logged in"),
+    }
+}
+
+priv fn slow_page(ctx: vena.Context) -> str {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < 60000000 {
+        acc += i % 7
+        i += 1
+    }
+    "<h1>slow ${acc}</h1>"
+}
+
+priv fn events(ctx: vena.Context) -> vena.Response {
+    vena.Response.sse(["{\"type\":\"hello\"}", "{\"type\":\"notes\",\"count\":${ctx.sqlite_count("notes")}}"])
+}
+
+priv fn admin(ctx: vena.Context) -> str {
+    let rows: str = ""
+    for row in ctx.sqlite_all("notes") {
+        rows.push("<tr><td>${row.int("id")}</td><td>${vena.esc(row.text("title"))}</td><td>${row.bool("done")}</td></tr>")
+    }
+    "<h1>Admin</h1><table><tr><th>id</th><th>title</th><th>done</th></tr>${rows}</table>"
+}
+
+priv fn echo_ws(ctx: vena.Context, message: str) -> str {
+    "echo:${message} (notes=${ctx.sqlite_count("notes")})"
+}
+
+pub fn build_app() -> vena.App {
+    let app = vena.App.new()
+    app.with_layout(layout)
+    app.after(vena.security_headers)
+    app.before(vena.cors_preflight)
+    app.after(vena.cors_headers)
+    app.page("/", home)
+    app.page("/users/{id}", user)
+    app.page("/slow", slow_page)
+    app.page("/docs", docs)
+    app.add_doc(.Get, "/api/health", "Health check", health)
+    app.add_doc(.Get, "/api/notes", "List notes", list_notes)
+    app.add_doc(.Post, "/api/notes", "Create note", create_note)
+    app.add_doc(.Get, "/api/notes/{id}", "Get note", get_note)
+    app.add_doc(.Delete, "/api/notes/{id}", "Delete note", delete_note)
+    app.add_doc(.Get, "/api/openapi.json", "OpenAPI document", openapi)
+    app.add_doc(.Post, "/api/login", "Login (session cookie)", login)
+    app.add_doc(.Get, "/api/me", "Current session user", me)
+    app.add_doc(.Get, "/api/events", "Server-sent events", events)
+    app.page("/admin", admin)
+    app.ws("/ws/echo", echo_ws)
+    move app
+}
+
+priv fn release_db_actor(move state: std.sync.Shared<std.sync.Mutex<std.sync.Sink<vena.DbRequest>>>) {
+    std.sync.Shared.release_mutex_with(move state, { move sink => std.sync.Sink.release(move sink) })
+}
+
+pub layer ExampleApp(move db_actor: std.sync.Shared<std.sync.Mutex<std.sync.Sink<vena.DbRequest>>>, move sessions: std.sync.Shared<std.sync.Mutex<vena.SessionStore>>, move queue: std.sync.Shared<std.sync.Mutex<vena.QueueStore>>): vena.AppFactory {
+    defer release_db_actor(move db_actor)
+    fn build() -> vena.App {
+        let app = build_app()
+        let sink: std.sync.Sink<vena.DbRequest> = std.sync.Shared.with_mutex(db_actor, { mut s => std.sync.Sink.share(s) })
+        app.with_db_actor(move sink)
+        app.with_sessions(sessions.share())
+        app.with_queue(queue.share())
+        move app
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, vena_sqlite.Sqlite } {
+        let db_path: str = std.sys.Env.var("DB_PATH") ?? "example.db"
+        let db = vena_sqlite.open(db_path)
+        let notes = vena.Table.new("notes")
+        notes.id()
+        notes.text("title")
+        notes.boolean("done")
+        notes.timestamps()
+        let _migrated: bool = vena_sqlite.migrate(db, [vena.Migration.create_table("create_notes", notes)])
+        if vena_sqlite.count(db, "notes") == 0 {
+            let _seed: i64 = vena_sqlite.insert(db, "notes", [("title", .Text("seeded note")), ("done", .Bool(false))])
+        }
+        let requests = std.sync.Channel.new<vena.DbRequest>(128)
+        let sink = requests.sink()
+        provide { ExampleApp(move std.sync.Shared.new_mutex(sink), move vena.sessions_open(), move vena.queue_open()) } {
+            let port_text: str = std.sys.Env.var("PORT") ?? "3000"
+            let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
+            scope {
+                let actor = fork {
+                    vena_sqlite.run_actor(requests, db)
+                }
+                let _served = try { vena_http.serve(vena_http.ServeConfig { port, workers: 8, static_dir: "example/public", static_prefix: "/public/" })? } catch { _ => () }
+                std.sync.Channel.close(requests)
+                actor.join_ok()
+                std.sync.Channel.close_drain(move requests, { move request => std.sync.Sink.release(move request.reply) })
+                vena_sqlite.close(db)
+                std.sync.Shared.release_mutex(move db)
+            }
+        }
+    }
+}

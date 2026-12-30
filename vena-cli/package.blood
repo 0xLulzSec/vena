@@ -1,0 +1,9 @@
+Package {
+    name: "vena_cli"
+    version: "0.1.0"
+    entry: "vena_cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "vena", source: .Path { path: "../vena" }, caps: [] }
+    ]
+}

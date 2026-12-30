@@ -1,0 +1,97 @@
+namespace vena
+
+// Auth & sessions, Laravel/Django style: server-side session store
+// shared across workers, cookie helpers, argon2id password hashing.
+// Note: Blood's crypto is pre-alpha and unaudited upstream; treat
+// password storage as experimental until that changes.
+
+pub struct Session {
+    user_id: i64,
+    data: Vec<(str, str)> = [],
+}
+
+pub struct SessionStore {
+    sessions: Map<str, Session>,
+    counter: u64 = 0,
+}
+
+pub fn sessions_open() -> std.sync.Shared<std.sync.Mutex<SessionStore>> {
+    std.sync.Shared.new_mutex(SessionStore { sessions: Map.new<str, Session>(), counter: 0 })
+}
+
+pub fn session_create(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, user_id: i64, secret: str) -> str {
+    std.sync.Shared.with_mutex(store, { mut s =>
+        s.counter += 1
+        let material: str = "${secret}:${user_id}:${s.counter}"
+        let digest = std.hash.blake3(std.bytes.of_str(material))
+        let token: str = std.enc.hex_str(digest)
+        s.sessions.insert(token.clone(), Session { user_id, data: [] })
+        token
+    })
+}
+
+pub fn session_user_id(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, token: str) -> Option<i64> {
+    std.sync.Shared.with_mutex(store, { mut s =>
+        match s.sessions.lookup(token) {
+            .Some(session) => .Some(session.user_id),
+            .None => .None,
+        }
+    })
+}
+
+pub fn session_delete(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, token: str) -> bool {
+    std.sync.Shared.with_mutex(store, { mut s =>
+        let existed: bool = s.sessions.contains(token)
+        s.sessions.remove(token)
+        existed
+    })
+}
+
+pub fn hash_password(password: str, salt: str) -> str {
+    let out = try {
+        std.crypto.argon2id(std.bytes.of_str(password), std.bytes.of_str(salt), 19456, 2, 1, 32)?
+    } catch { _ => [] }
+    std.enc.hex_str(out)
+}
+
+pub fn verify_password(password: str, salt: str, expected_hex: str) -> bool {
+    let actual: str = hash_password(password, salt)
+    if actual.len() != expected_hex.len() || actual.is_empty() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < actual.len() {
+        if actual.byte(i) != expected_hex.byte(i) { diff += 1 }
+        i += 1
+    }
+    diff == 0
+}
+
+pub fn Context.cookie(c: Context, name: str) -> Option<str> {
+    let header: str = c.header("cookie") ?? return .None
+    for part in header.split(";") {
+        let kv = part.trim().split("=")
+        if kv.len() >= 2 && kv[0].trim() == name {
+            return .Some(kv[1].trim().clone())
+        }
+    }
+    .None
+}
+
+pub fn Context.session_user(c: Context) -> Option<i64> {
+    let token: str = c.cookie("vena_session") ?? return .None
+    match c.sessions {
+        .Some(store) => session_user_id(store, token),
+        .None => .None,
+    }
+}
+
+pub fn Response.with_cookie(move r: Response, name: str, value: str, max_age: u64) -> Response {
+    r.with_header("set-cookie", "${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${max_age}")
+}
+
+pub fn Context.create_session(c: Context, user_id: i64, secret: str) -> str {
+    match c.sessions {
+        .Some(store) => session_create(store, user_id, secret),
+        .None => "",
+    }
+}

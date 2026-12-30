@@ -1,0 +1,143 @@
+namespace vena
+
+@derive(std.Json)
+pub struct Note { title: str, done: bool }
+
+priv fn home_page(ctx: Context) -> str {
+    "<h1>Hello from Vena</h1>"
+}
+
+priv fn user_page(ctx: Context) -> str {
+    let id: str = ctx.param("id") ?? "?"
+    "<h1>User ${esc(id)}</h1>"
+}
+
+priv fn docs_page(ctx: Context) -> str {
+    let slug: str = ctx.param("slug") ?? ""
+    "<article>${esc(slug)}</article>"
+}
+
+priv fn root_layout(ctx: Context, move children: str) -> str {
+    "<html><body><nav>Vena</nav>${children}</body></html>"
+}
+
+priv fn not_found(ctx: Context) -> str {
+    "<h1>404</h1>"
+}
+
+priv fn list_notes(ctx: Context) -> Response {
+    let q: str = ctx.query("q") ?? ""
+    json(200, Note { title: q, done: false })
+}
+
+priv fn create_note(ctx: Context) -> Response {
+    let note = try { ctx.body_json<Note>()? } catch { _ => Note { title: "bad", done: false } }
+    json(201, note)
+}
+
+priv fn require_key(ctx: Context) -> Option<Response> {
+    if ctx.request.path.starts_with("/api") && ctx.header("x-key") is .None {
+        return .Some(Response.error(401, "missing x-key"))
+    }
+    .None
+}
+
+priv fn stamp(ctx: Context, move resp: Response) -> Response {
+    resp.with_header("x-powered-by", "vena")
+}
+
+priv fn build_app() -> App {
+    let app = App.new()
+    app.with_layout(root_layout)
+    app.with_not_found(not_found)
+    app.before(require_key)
+    app.after(stamp)
+    app.page("/", home_page)
+    app.page("/users/{id}", user_page)
+    app.page("/docs/{slug...}", docs_page)
+    app.get("/api/notes", list_notes)
+    app.post("/api/notes", create_note)
+    move app
+}
+
+test "page renders inside layout" {
+    let app = build_app()
+    let resp = app.handle(move Request.new(.Get, "/"))
+    assert resp.status == 200
+    assert resp.content_type == "text/html; charset=utf-8"
+    assert resp.body.contains("<nav>Vena</nav><h1>Hello from Vena</h1>")
+    assert resp.headers.len() == 1
+    app.close()
+}
+
+test "dynamic page param is escaped" {
+    let app = build_app()
+    let resp = app.handle(move Request.new(.Get, "/users/%3Cscript%3E"))
+    assert resp.body.contains("User &lt;script&gt;")
+    app.close()
+}
+
+test "catch-all page" {
+    let app = build_app()
+    let resp = app.handle(move Request.new(.Get, "/docs/guide/routing/intro"))
+    assert resp.body.contains("<article>guide/routing/intro</article>")
+    app.close()
+}
+
+test "api route with query and middleware header" {
+    let app = build_app()
+    let req = Request.new(.Get, "/api/notes?q=hello%20world")
+    req.headers.push(("x-key", "secret"))
+    let resp = app.handle(move req)
+    assert resp.status == 200
+    assert resp.body == "{\"title\":\"hello world\",\"done\":false}"
+    app.close()
+}
+
+test "middleware short-circuits api without key" {
+    let app = build_app()
+    let resp = app.handle(move Request.new(.Get, "/api/notes"))
+    assert resp.status == 401
+    app.close()
+}
+
+test "post json body round-trips" {
+    let app = build_app()
+    let req = Request.new(.Post, "/api/notes")
+    req.headers.push(("x-key", "secret"))
+    req.body = "{\"title\":\"ship it\",\"done\":true}"
+    let resp = app.handle(move req)
+    assert resp.status == 201
+    assert resp.body == "{\"title\":\"ship it\",\"done\":true}"
+    app.close()
+}
+
+test "unknown path renders not-found page" {
+    let app = build_app()
+    let resp = app.handle(move Request.new(.Get, "/nope"))
+    assert resp.status == 404
+    assert resp.body.contains("<h1>404</h1>")
+    app.close()
+}
+
+test "wrong method is 405 with Allow" {
+    let app = build_app()
+    let req = Request.new(.Delete, "/api/notes")
+    req.headers.push(("x-key", "secret"))
+    let resp = app.handle(move req)
+    assert resp.status == 405
+    assert resp.headers[0].0 == "Allow"
+    assert resp.headers[0].1 == "GET, POST"
+    app.close()
+}
+
+test "file-based routing convention" {
+    assert file_route("app/page.blood") == .Some("/")
+    assert file_route("app/users/page.blood") == .Some("/users")
+    assert file_route("app/users/[id]/page.blood") == .Some("/users/{id}")
+    assert file_route("app/docs/[...slug]/page.blood") == .Some("/docs/{slug...}")
+    assert file_route("app/api/users/route.blood") == .Some("/api/users")
+    assert file_route("app/(marketing)/about/page.blood") == .Some("/about")
+    assert file_route("app/layout.blood") == .None
+    assert file_route("lib/util.blood") == .None
+}

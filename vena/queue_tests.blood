@@ -1,0 +1,19 @@
+namespace vena
+
+test "queue fifo" {
+    let q = queue_open()
+    queue_push(q, "send-email", "{\"to\":\"a@b.co\"}")
+    queue_push(q, "resize-image", "{\"id\":3}")
+    assert queue_len(q) == 2
+    let first = queue_pop(q) ?? Job { name: "", payload: "" }
+    assert first.name == "send-email"
+    assert queue_len(q) == 1
+    std.sync.Shared.release_mutex(move q)
+}
+
+test "sse response format" {
+    let resp = Response.sse(["hello", "world"])
+    assert resp.content_type == "text/event-stream"
+    assert resp.body == "data: hello\n\ndata: world\n\n"
+    assert sse_event("note", "{}") == "event: note\ndata: {}\n\n"
+}

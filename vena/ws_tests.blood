@@ -1,0 +1,35 @@
+namespace vena
+
+test "sha1 and websocket accept key rfc6455" {
+    assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "websocket frame codec" {
+    let frame: Vec<u8> = ws_encode_text("hello")
+    assert frame[0] == 129
+    assert frame[1] == 5
+    let decoded = ws_decode_frame(frame) ?? (0, [], 0)
+    assert decoded.0 == 1
+    assert (std.bytes.to_str(decoded.1) ?? "") == "hello"
+    assert decoded.2 == 7
+    // masked client frame for "Hi" with mask 01 02 03 04
+    let masked: Vec<u8> = [129, 130, 1, 2, 3, 4, 72 ^ 1, 105 ^ 2]
+    let client = ws_decode_frame(masked) ?? (0, [], 0)
+    assert (std.bytes.to_str(client.1) ?? "") == "Hi"
+    assert ws_decode_frame([129]) is .None
+}
+
+priv fn echo_ws(ctx: Context, message: str) -> str {
+    "echo:${message}"
+}
+
+test "ws route reply" {
+    let app = App.new()
+    app.ws("/ws/echo", echo_ws)
+    let reply: str = app.ws_reply(move Request.new(.Get, "/ws/echo"), "ping") ?? ""
+    assert reply == "echo:ping"
+    assert app.ws_reply(move Request.new(.Get, "/ws/other"), "ping") is .None
+    app.close()
+}

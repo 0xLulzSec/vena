@@ -1,0 +1,48 @@
+namespace vena
+
+test "schema and migration sql" {
+    let t = Table.new("notes")
+    t.id()
+    t.text("title")
+    t.boolean("done")
+    t.unique_text("slug")
+    t.timestamps()
+    let sql: str = create_table_sql(t)
+    assert sql == "create table if not exists notes (id integer primary key, title text not null, done boolean not null default false, slug text unique not null, created_at text not null default '', updated_at text not null default '')"
+    let m = Migration.create_table("create_notes", t)
+    assert m.up.len() == 1
+    assert m.down[0] == "drop table if exists notes"
+}
+
+test "query builder binds params" {
+    let q = Query.new("notes")
+    q.where_eq("done", .Bool(false))
+    q.where_op("id", ">", .Int(10))
+    q.order("id")
+    q.limit(20)
+    let built = q.to_sql()
+    assert built.0 == "select * from notes where done = ? and id > ? order by id limit 20"
+    assert built.1.len() == 2
+    let ins = insert_sql("notes", [("title", .Text("hi")), ("done", .Bool(true))])
+    assert ins.0 == "insert into notes (title, done) values (?, ?)"
+    let upd = update_sql("notes", 7, [("done", .Bool(true))])
+    assert upd.0 == "update notes set done = ? where id = ?"
+    assert upd.1[1] == .Int(7)
+}
+
+test "memory driver crud" {
+    let db = db_open()
+    let a: i64 = db_insert(db, "notes", [("title", .Text("first")), ("done", .Bool(false))])
+    let b: i64 = db_insert(db, "notes", [("title", .Text("second")), ("done", .Bool(true))])
+    assert a == 1 && b == 2
+    assert db_count(db, "notes") == 2
+    let row = db_find(db, "notes", a) ?? Row { fields: [] }
+    assert row.text("title") == "first"
+    assert row.bool("done") == false
+    assert db_where(db, "notes", "done", .Bool(true)).len() == 1
+    assert db_update(db, "notes", a, [("done", .Bool(true))])
+    assert (db_find(db, "notes", a) ?? Row { fields: [] }).bool("done")
+    assert db_delete(db, "notes", b)
+    assert db_count(db, "notes") == 1
+    std.sync.Shared.release_mutex(move db)
+}

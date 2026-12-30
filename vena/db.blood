@@ -1,0 +1,453 @@
+namespace vena
+
+// Data layer, Laravel/Django style: schema builder, migrations (SQL
+// generation), query builder with bound parameters, and a driver.
+// The bundled driver is in-memory and shareable across workers; a SQL
+// driver (SQLite/Postgres) executes the same generated SQL + params.
+
+@derive(Eq, Show)
+pub enum DbValue { Null, Int(i64), Real(f64), Text(str), Bool(bool) }
+
+pub struct Row {
+    fields: Vec<(str, DbValue)> = [],
+}
+
+pub fn Row.get(r: Row, name: str) -> Option<DbValue> {
+    for pair in r.fields {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn Row.text(r: Row, name: str) -> str {
+    match r.get(name) {
+        .Some(.Text(v)) => v.clone(),
+        .Some(.Int(v)) => "${v}",
+        _ => "",
+    }
+}
+
+pub fn Row.int(r: Row, name: str) -> i64 {
+    match r.get(name) {
+        .Some(.Int(v)) => v,
+        .Some(.Bool(v)) => if v { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+pub fn Row.bool(r: Row, name: str) -> bool {
+    match r.get(name) {
+        .Some(.Bool(v)) => v,
+        .Some(.Int(v)) => v != 0,
+        _ => false,
+    }
+}
+
+pub fn Row.set(mut r: Row, name: str, value: DbValue) {
+    let i: u64 = 0
+    while i < r.fields.len() {
+        if r.fields[i].0 == name {
+            r.fields[i] = (name.clone(), value.clone())
+            return
+        }
+        i += 1
+    }
+    r.fields.push((name.clone(), value.clone()))
+}
+
+pub struct Column {
+    name: str,
+    kind: str,
+    primary: bool = false,
+    unique: bool = false,
+    nullable: bool = false,
+    default_sql: str = "",
+}
+
+pub struct Table {
+    name: str,
+    columns: Vec<Column> = [],
+}
+
+pub fn Table.new(name: str) -> Table {
+    Table { name: name.clone(), columns: [] }
+}
+
+pub fn Table.id(mut t: Table) {
+    t.columns.push(Column { name: "id", kind: "integer", primary: true, unique: false, nullable: false, default_sql: "" })
+}
+
+pub fn Table.text(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "text", primary: false, unique: false, nullable: false, default_sql: "" })
+}
+
+pub fn Table.integer(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "integer", primary: false, unique: false, nullable: false, default_sql: "" })
+}
+
+pub fn Table.real(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "real", primary: false, unique: false, nullable: false, default_sql: "" })
+}
+
+pub fn Table.boolean(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "boolean", primary: false, unique: false, nullable: false, default_sql: "false" })
+}
+
+pub fn Table.unique_text(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "text", primary: false, unique: true, nullable: false, default_sql: "" })
+}
+
+pub fn Table.nullable_text(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "text", primary: false, unique: false, nullable: true, default_sql: "" })
+}
+
+pub fn Table.timestamps(mut t: Table) {
+    t.columns.push(Column { name: "created_at", kind: "text", primary: false, unique: false, nullable: false, default_sql: "''" })
+    t.columns.push(Column { name: "updated_at", kind: "text", primary: false, unique: false, nullable: false, default_sql: "''" })
+}
+
+pub fn create_table_sql(t: Table) -> str {
+    let parts: Vec<str> = []
+    for col in t.columns {
+        let def: str = "${col.name} ${col.kind}"
+        if col.primary { def.push(" primary key") }
+        if col.unique { def.push(" unique") }
+        if !col.nullable && !col.primary { def.push(" not null") }
+        if !col.default_sql.is_empty() { def.push(" default ${col.default_sql}") }
+        parts.push(def)
+    }
+    "create table if not exists ${t.name} (${std.text.join(parts, ", ")})"
+}
+
+pub fn drop_table_sql(t: Table) -> str {
+    "drop table if exists ${t.name}"
+}
+
+pub struct Migration {
+    name: str,
+    up: Vec<str> = [],
+    down: Vec<str> = [],
+}
+
+pub fn Migration.create_table(name: str, t: Table) -> Migration {
+    Migration { name: name.clone(), up: [create_table_sql(t)], down: [drop_table_sql(t)] }
+}
+
+pub struct Query {
+    table: str,
+    wheres: Vec<(str, str, DbValue)> = [],
+    order_by: str = "",
+    limit: u64 = 0,
+    offset: u64 = 0,
+}
+
+pub fn Query.new(table: str) -> Query {
+    Query { table: table.clone(), wheres: [], order_by: "", limit: 0, offset: 0 }
+}
+
+pub fn Query.where_eq(mut q: Query, column: str, value: DbValue) {
+    q.wheres.push((column.clone(), "=".clone(), value.clone()))
+}
+
+pub fn Query.where_op(mut q: Query, column: str, op: str, value: DbValue) {
+    q.wheres.push((column.clone(), op.clone(), value.clone()))
+}
+
+pub fn Query.order(mut q: Query, column: str) {
+    q.order_by = column.clone()
+}
+
+pub fn Query.limit(mut q: Query, n: u64) {
+    q.limit = n
+}
+
+pub fn Query.to_sql(q: Query) -> (str, Vec<DbValue>) {
+    let sql: str = "select * from ${q.table}"
+    let params: Vec<DbValue> = []
+    if q.wheres.len() > 0 {
+        let clauses: Vec<str> = []
+        for w in q.wheres {
+            clauses.push("${w.0} ${w.1} ?")
+            params.push(w.2.clone())
+        }
+        sql.push(" where ${std.text.join(clauses, " and ")}")
+    }
+    if !q.order_by.is_empty() {
+        sql.push(" order by ${q.order_by}")
+    }
+    if q.limit > 0 {
+        sql.push(" limit ${q.limit}")
+    }
+    if q.offset > 0 {
+        sql.push(" offset ${q.offset}")
+    }
+    (sql, params)
+}
+
+pub fn insert_sql(table: str, fields: Vec<(str, DbValue)>) -> (str, Vec<DbValue>) {
+    let names: Vec<str> = []
+    let marks: Vec<str> = []
+    let params: Vec<DbValue> = []
+    for pair in fields {
+        names.push(pair.0.clone())
+        marks.push("?")
+        params.push(pair.1.clone())
+    }
+    ("insert into ${table} (${std.text.join(names, ", ")}) values (${std.text.join(marks, ", ")})", params)
+}
+
+pub fn update_sql(table: str, id: i64, fields: Vec<(str, DbValue)>) -> (str, Vec<DbValue>) {
+    let sets: Vec<str> = []
+    let params: Vec<DbValue> = []
+    for pair in fields {
+        sets.push("${pair.0} = ?")
+        params.push(pair.1.clone())
+    }
+    params.push(.Int(id))
+    ("update ${table} set ${std.text.join(sets, ", ")} where id = ?", params)
+}
+
+// In-memory driver. Share one handle across workers:
+//   let db = vena.db_open()
+//   layer MyApp(move db: vena.DbHandle): vena.AppFactory { build uses db.share() }
+pub struct MemoryDb {
+    tables: Map<str, Vec<Row>>,
+    next_id: Map<str, u64>,
+}
+
+pub fn db_open() -> std.sync.Shared<std.sync.Mutex<MemoryDb>> {
+    std.sync.Shared.new_mutex(MemoryDb { tables: Map.new<str, Vec<Row>>(), next_id: Map.new<str, u64>() })
+}
+
+pub fn db_insert(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, fields: Vec<(str, DbValue)>) -> i64 {
+    std.sync.Shared.with_mutex(db, { mut store =>
+        let id: u64 = (store.next_id.lookup(table) ?? 0) + 1
+        store.next_id.insert(table.clone(), id)
+        let row = Row { fields: fields.clone() }
+        row.set("id", .Int(id.to_i64()))
+        let rows: Vec<Row> = store.tables.lookup(table) ?? []
+        rows.push(row)
+        store.tables.insert(table.clone(), rows)
+        id.to_i64()
+    })
+}
+
+pub fn db_find(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, id: i64) -> Option<Row> {
+    std.sync.Shared.with_mutex(db, { mut store =>
+        let rows: Vec<Row> = store.tables.lookup(table) ?? []
+        let found: Option<Row> = .None
+        for row in rows {
+            if row.int("id") == id { found = .Some(row.clone()) }
+        }
+        found
+    })
+}
+
+pub fn db_all(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str) -> Vec<Row> {
+    std.sync.Shared.with_mutex(db, { mut store =>
+        store.tables.lookup(table) ?? []
+    })
+}
+
+pub fn db_where(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, column: str, value: DbValue) -> Vec<Row> {
+    std.sync.Shared.with_mutex(db, { mut store =>
+        let rows: Vec<Row> = store.tables.lookup(table) ?? []
+        let out: Vec<Row> = []
+        for row in rows {
+            if row.get(column) == .Some(value.clone()) {
+                out.push(row.clone())
+            }
+        }
+        out
+    })
+}
+
+pub fn db_update(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, id: i64, fields: Vec<(str, DbValue)>) -> bool {
+    std.sync.Shared.with_mutex(db, { mut store =>
+        let rows: Vec<Row> = store.tables.lookup(table) ?? []
+        let done: bool = false
+        let i: u64 = 0
+        while i < rows.len() {
+            if rows[i].int("id") == id {
+                for pair in fields {
+                    rows[i].set(pair.0, pair.1.clone())
+                }
+                done = true
+            }
+            i += 1
+        }
+        store.tables.insert(table.clone(), rows)
+        done
+    })
+}
+
+pub fn db_delete(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, id: i64) -> bool {
+    std.sync.Shared.with_mutex(db, { mut store =>
+        let rows: Vec<Row> = store.tables.lookup(table) ?? []
+        let kept: Vec<Row> = []
+        let done: bool = false
+        for row in rows {
+            if row.int("id") == id {
+                done = true
+            } else {
+                kept.push(row.clone())
+            }
+        }
+        store.tables.insert(table.clone(), kept)
+        done
+    })
+}
+
+pub fn db_count(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str) -> u64 {
+    std.sync.Shared.with_mutex(db, { mut store =>
+        let rows: Vec<Row> = store.tables.lookup(table) ?? []
+        rows.len()
+    })
+}
+
+
+// Context conveniences: ctx.db_insert("notes", [...]) etc.
+pub fn Context.db_insert(c: Context, table: str, fields: Vec<(str, DbValue)>) -> i64 {
+    match c.db {
+        .Some(db) => db_insert(db, table, fields),
+        .None => 0,
+    }
+}
+
+pub fn Context.db_find(c: Context, table: str, id: i64) -> Option<Row> {
+    match c.db {
+        .Some(db) => db_find(db, table, id),
+        .None => .None,
+    }
+}
+
+pub fn Context.db_all(c: Context, table: str) -> Vec<Row> {
+    match c.db {
+        .Some(db) => db_all(db, table),
+        .None => [],
+    }
+}
+
+pub fn Context.db_where(c: Context, table: str, column: str, value: DbValue) -> Vec<Row> {
+    match c.db {
+        .Some(db) => db_where(db, table, column, value),
+        .None => [],
+    }
+}
+
+pub fn Context.db_update(c: Context, table: str, id: i64, fields: Vec<(str, DbValue)>) -> bool {
+    match c.db {
+        .Some(db) => db_update(db, table, id, fields),
+        .None => false,
+    }
+}
+
+pub fn Context.db_delete(c: Context, table: str, id: i64) -> bool {
+    match c.db {
+        .Some(db) => db_delete(db, table, id),
+        .None => false,
+    }
+}
+
+pub fn Context.db_count(c: Context, table: str) -> u64 {
+    match c.db {
+        .Some(db) => db_count(db, table),
+        .None => 0,
+    }
+}
+
+// Opaque SQLite connection handle; the driver lives in vena-sqlite so
+// the core stays dependency-free. Context carries it like the memory db.
+pub struct SqliteConn {
+    raw: u64 = 0,
+}
+
+// DB actor protocol: stored handlers cannot call FFI/services, so they
+// send data requests over a channel to a DB worker that owns the
+// connection (see vena-sqlite run_actor). Replies come back the same way.
+pub struct DbReply {
+    id: i64 = 0,
+    rows: Vec<Row> = [],
+    ok: bool = false,
+    count: u64 = 0,
+}
+
+pub struct DbRequest {
+    op: str,
+    table: str,
+    id: i64 = 0,
+    fields: Vec<(str, DbValue)> = [],
+    column: str = "",
+    value: DbValue = .Null,
+    reply: std.sync.Sink<DbReply>,
+}
+
+priv fn Context.db_call(c: Context, op: str, table: str, id: i64, fields: Vec<(str, DbValue)>, column: str, value: DbValue) -> DbReply {
+    match c.db_actor {
+        .Some(sink) => {
+            let reply_channel = std.sync.Channel.new<DbReply>(1)
+            let request = DbRequest {
+                op: op.clone(),
+                table: table.clone(),
+                id,
+                fields: fields.clone(),
+                column: column.clone(),
+                value: value.clone(),
+                reply: reply_channel.sink(),
+            }
+            let actor_sink = std.sync.Sink.share(sink)
+            let sent = actor_sink.send(move request)
+            std.sync.Sink.release(move actor_sink)
+            let failed: bool = match move sent {
+                .Ok(_) => false,
+                .Err(.Full { item }) => {
+                    let DbRequest { reply, .. } = move item
+                    std.sync.Sink.release(move reply)
+                    true
+                }
+                .Err(.Closed { item }) => {
+                    let DbRequest { reply, .. } = move item
+                    std.sync.Sink.release(move reply)
+                    true
+                }
+            }
+            if failed {
+                std.sync.Channel.release(move reply_channel)
+                return DbReply { id: 0, rows: [], ok: false, count: 0 }
+            }
+            let reply: DbReply = try { reply_channel.recv()? } catch { _ => DbReply { id: 0, rows: [], ok: false, count: 0 } }
+            std.sync.Channel.release(move reply_channel)
+            reply
+        }
+        .None => DbReply { id: 0, rows: [], ok: false, count: 0 },
+    }
+}
+
+pub fn Context.sqlite_insert(c: Context, table: str, fields: Vec<(str, DbValue)>) -> i64 {
+    c.db_call("insert", table, 0, fields, "", .Null).id
+}
+
+pub fn Context.sqlite_find(c: Context, table: str, id: i64) -> Option<Row> {
+    let reply: DbReply = c.db_call("find", table, id, [], "", .Null)
+    if reply.rows.is_empty() { .None } else { .Some(reply.rows[0].clone()) }
+}
+
+pub fn Context.sqlite_all(c: Context, table: str) -> Vec<Row> {
+    c.db_call("all", table, 0, [], "", .Null).rows
+}
+
+pub fn Context.sqlite_where(c: Context, table: str, column: str, value: DbValue) -> Vec<Row> {
+    c.db_call("where", table, 0, [], column, value).rows
+}
+
+pub fn Context.sqlite_update(c: Context, table: str, id: i64, fields: Vec<(str, DbValue)>) -> bool {
+    c.db_call("update", table, id, fields, "", .Null).ok
+}
+
+pub fn Context.sqlite_delete(c: Context, table: str, id: i64) -> bool {
+    c.db_call("delete", table, id, [], "", .Null).ok
+}
+
+pub fn Context.sqlite_count(c: Context, table: str) -> u64 {
+    c.db_call("count", table, 0, [], "", .Null).count
+}

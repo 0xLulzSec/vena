@@ -1,0 +1,1 @@
+Workspace { members: ["vena", "vena-http", "vena-cli", "example", "demo-app", "vena-sqlite"] }

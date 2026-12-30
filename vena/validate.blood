@@ -1,0 +1,132 @@
+namespace vena
+
+// Validation, Laravel/FastAPI style: collect field errors, answer 422
+// with a JSON error bag. Also OpenAPI generation from the route table.
+
+pub struct Validator {
+    errors: Vec<(str, str)> = [],
+}
+
+pub fn Validator.new() -> Validator {
+    Validator { errors: [] }
+}
+
+pub fn Validator.required(mut v: Validator, field: str, value: str) {
+    if value.trim().is_empty() {
+        v.errors.push((field.clone(), "${field} is required"))
+    }
+}
+
+pub fn Validator.min_len(mut v: Validator, field: str, value: str, min: u64) {
+    if value.len() < min {
+        v.errors.push((field.clone(), "${field} must be at least ${min} characters"))
+    }
+}
+
+pub fn Validator.max_len(mut v: Validator, field: str, value: str, max: u64) {
+    if value.len() > max {
+        v.errors.push((field.clone(), "${field} must be at most ${max} characters"))
+    }
+}
+
+pub fn Validator.email(mut v: Validator, field: str, value: str) {
+    let parts = value.split("@")
+    let ok: bool = parts.len() == 2 && !parts[0].is_empty() && parts[1].contains(".") && !parts[1].starts_with(".") && !parts[1].ends_with(".")
+    if !ok {
+        v.errors.push((field.clone(), "${field} must be a valid email"))
+    }
+}
+
+pub fn Validator.integer(mut v: Validator, field: str, value: str) {
+    let parsed = try { std.num.parse_i64(value)? } catch { _ => return v.errors.push((field.clone(), "${field} must be an integer")) }
+    let _ = parsed
+}
+
+pub fn Validator.ok(v: Validator) -> bool {
+    v.errors.is_empty()
+}
+
+pub fn Validator.error_response(v: Validator) -> Response {
+    let parts: Vec<str> = []
+    for pair in v.errors {
+        parts.push("${std.json.encode<str>(pair.0)}:${std.json.encode<str>(pair.1)}")
+    }
+    let joined: str = std.text.join(parts, ", ")
+    Response.raw_json(422, "{\"errors\":{${joined}}}")
+}
+
+// OpenAPI 3.1 document generated from registered routes and pages.
+pub fn App.openapi(app: App, title: str, version: str) -> str {
+    let patterns: Vec<str> = []
+    for route in app.routes {
+        if !patterns.contains(route.pattern) { patterns.push(route.pattern.clone()) }
+    }
+    for page_route in app.pages {
+        if !patterns.contains(page_route.pattern) { patterns.push(page_route.pattern.clone()) }
+    }
+    let paths: Vec<str> = []
+    for pattern in patterns {
+        let methods: Vec<str> = []
+        for route in app.routes {
+            if route.pattern == pattern {
+                let summary: str = if route.summary.is_empty() { "${route.method.name()} ${route.pattern}" } else { route.summary.clone() }
+                let summary_json: str = std.json.encode<str>(summary)
+                let method_name: str = lower_method(route.method)
+                methods.push("\"${method_name}\":{\"summary\":${summary_json},\"responses\":{\"200\":{\"description\":\"OK\"}}}")
+            }
+        }
+        for page_route in app.pages {
+            if page_route.pattern == pattern {
+                let summary_json: str = std.json.encode<str>("Page ${page_route.pattern}")
+                methods.push("\"get\":{\"summary\":${summary_json},\"responses\":{\"200\":{\"description\":\"HTML\"}}}")
+            }
+        }
+        let pattern_json: str = std.json.encode<str>(pattern)
+        let methods_joined: str = std.text.join(methods, ",")
+        paths.push("${pattern_json}:{${methods_joined}}")
+    }
+    let joined: str = std.text.join(paths, ",")
+    let title_json: str = std.json.encode<str>(title)
+    let version_json: str = std.json.encode<str>(version)
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":${title_json},\"version\":${version_json}},\"paths\":{${joined}}}"
+}
+
+priv fn lower_method(m: Method) -> str {
+    match m {
+        .Get => "get",
+        .Post => "post",
+        .Put => "put",
+        .Patch => "patch",
+        .Delete => "delete",
+        .Head => "head",
+        .Options => "options",
+    }
+}
+
+pub fn App.docs_page(app: App, title: str, version: str) -> str {
+    let spec: str = app.openapi(title, version)
+    "<!doctype html><html><head><title>${esc(title)} API</title></head><body><h1>${esc(title)} ${esc(version)}</h1><pre>${esc(spec)}</pre></body></html>"
+}
+
+// Security defaults, Django style: attach with app.after(vena.security_headers).
+pub fn security_headers(ctx: Context, move resp: Response) -> Response {
+    let r1: Response = resp.with_header("x-content-type-options", "nosniff")
+    let r2: Response = r1.with_header("x-frame-options", "DENY")
+    let r3: Response = r2.with_header("referrer-policy", "strict-origin-when-cross-origin")
+    r3.with_header("content-security-policy", "default-src 'self'")
+}
+
+// Permissive CORS for APIs: app.before(vena.cors_preflight) and
+// app.after(vena.cors_headers). Restrict origins in production by
+// writing your own hooks.
+pub fn cors_preflight(ctx: Context) -> Option<Response> {
+    if ctx.request.method == .Options {
+        let resp = Response.text(204, "")
+        return .Some(resp.with_header("access-control-allow-origin", "*").with_header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS").with_header("access-control-allow-headers", "content-type, authorization"))
+    }
+    .None
+}
+
+pub fn cors_headers(ctx: Context, move resp: Response) -> Response {
+    resp.with_header("access-control-allow-origin", "*")
+}

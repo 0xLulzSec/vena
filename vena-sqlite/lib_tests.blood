@@ -1,0 +1,42 @@
+namespace vena_sqlite
+
+test "sqlite crud and migration" {
+    provide { Sqlite } {
+    let db = open(":memory:")
+    let notes = vena.Table.new("notes")
+    notes.id()
+    notes.text("title")
+    notes.boolean("done")
+    notes.timestamps()
+    assert migrate(db, [vena.Migration.create_table("create_notes", notes)])
+    assert migrate(db, [vena.Migration.create_table("create_notes", notes)])
+    let a: i64 = insert(db, "notes", [("title", .Text("first")), ("done", .Bool(false))])
+    let b: i64 = insert(db, "notes", [("title", .Text("second 'quoted'")), ("done", .Bool(true))])
+    assert a == 1 && b == 2
+    assert count(db, "notes") == 2
+    let row = find(db, "notes", b) ?? vena.Row { fields: [] }
+    assert row.text("title") == "second 'quoted'"
+    assert row.int("done") == 1
+    assert where_eq(db, "notes", "done", .Bool(true)).len() == 1
+    assert update(db, "notes", a, [("done", .Bool(true))])
+    assert (find(db, "notes", a) ?? vena.Row { fields: [] }).int("done") == 1
+    assert delete(db, "notes", b)
+    assert count(db, "notes") == 1
+    close(db)
+    std.sync.Shared.release_mutex(move db)
+    }
+}
+
+test "sqlite injection is bound, not executed" {
+    provide { Sqlite } {
+    let db = open(":memory:")
+    assert exec_sql(db, "create table notes (id integer primary key, title text)")
+    let evil: str = "x'); drop table notes; --"
+    let id: i64 = insert(db, "notes", [("title", .Text(evil.clone()))])
+    assert id == 1
+    assert count(db, "notes") == 1
+    assert (find(db, "notes", id) ?? vena.Row { fields: [] }).text("title") == evil
+    close(db)
+    std.sync.Shared.release_mutex(move db)
+    }
+}

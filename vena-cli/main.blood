@@ -1,0 +1,152 @@
+namespace vena_cli
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd: str = if args.len() > 0 { args[0].clone() } else { "help".clone() }
+        match cmd {
+            "gen" => gen(arg_or(args, 1, "."))?,
+            "dev" => dev(arg_or(args, 1, "app.main"), arg_or(args, 2, "."))?,
+            "build" => build_cmd(arg_or(args, 1, "app.main"), arg_or(args, 2, "."), arg_or(args, 3, "dist/app"))?,
+            "new" => scaffold(arg_or(args, 1, "my-vena-app"))?,
+            _ => std.sys.Stdio.eprintln(usage()),
+        }
+    }
+}
+
+priv fn arg_or(args: Vec<str>, index: u64, fallback: str) -> str {
+    if index < args.len() { args[index].clone() } else { fallback.clone() }
+}
+
+priv fn usage() -> str {
+    "vena — full-stack framework in pure Blood\n\n  vena new <name>          scaffold a new app\n  vena gen [dir]           scan app/** and generate routes.gen.blood\n  vena dev [entry] [dir]   run the app, restart on .blood changes\n  vena build [entry] [dir] [out]  compile the app to one native binary\n"
+}
+
+priv fn collect(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for entry in entries {
+        if entry.hidden { continue }
+        let rel: str = if prefix.is_empty() { entry.name.clone() } else { "${prefix}/${entry.name}" }
+        let full: str = "${dir}/${entry.name}"
+        match entry.kind {
+            .Dir => collect(full, rel, mut out)?,
+            .File => {
+                if entry.name.ends_with(".blood") { out.push(rel) }
+            }
+            _ => (),
+        }
+    }
+}
+
+priv fn app_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    collect("${dir}/app", "app", mut files)?
+    files.sort()
+    move files
+}
+
+priv fn gen(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let files = app_files(dir)?
+    std.sys.write_text("${dir}/routes.gen.blood", gen_routes(files.clone()))?
+    std.sys.Stdio.eprintln(route_table(files))
+    std.sys.Stdio.eprintln("wrote ${dir}/routes.gen.blood")
+}
+
+priv fn fingerprint(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    collect(dir, "", mut files)?
+    files.sort()
+    let out: str = ""
+    for file in files {
+        let stat = try { std.sys.Fs.lstat("${dir}/${file}")? } catch { _ => continue }
+        out.push("${file}:${stat.modified.ns}:${stat.len};")
+    }
+    out
+}
+
+priv fn spawn_app(entry: str, dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    cmd.args = ["run", entry.clone()]
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, options)?
+}
+
+priv fn dev(entry: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln("vena dev: ${entry} in ${dir} (watching .blood files)")
+    let seen: str = fingerprint(dir)?
+    while true {
+        let child = spawn_app(entry, dir)?
+        let outcome = try { watch(mut child, dir, seen)? } catch { _ => ("exited", seen.clone()) }
+        child.abort()
+        if outcome.0 == "exited" {
+            std.sys.Stdio.eprintln("vena dev: app exited, waiting for changes")
+            while fingerprint(dir)? == seen {
+                std.time.sleep(std.time.Duration { ns: 500000000 })
+            }
+        } else {
+            std.sys.Stdio.eprintln("vena dev: change detected, restarting")
+        }
+        seen = fingerprint(dir)?
+    }
+}
+
+// Returns ("changed"|"exited", fingerprint-at-exit).
+priv fn watch(mut child: std.sys.IoChild, dir: str, seen: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    while true {
+        std.time.sleep(std.time.Duration { ns: 500000000 })
+        let now: str = fingerprint(dir)?
+        if now != seen {
+            return ("changed", now)
+        }
+        let exited = try { child.try_wait()? } catch { _ => .None }
+        if exited is .Some(status) {
+            return ("exited", seen.clone())
+        }
+    }
+    ("exited", seen.clone())
+}
+
+priv fn scaffold(name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${name}/app/api/health")?
+    std.sys.write_text("${name}/package.blood", "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"app.main\"\n    ffi: Ffi {}\n    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]\n    deps: [\n        Dep { name: \"vena\", source: .Path { path: \"../vena\" }, caps: [] }\n        Dep { name: \"vena_http\", source: .Path { path: \"../vena-http\" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }\n    ]\n}\n")?
+    std.sys.write_text("${name}/main.blood", "namespace app\n\npub layer MyApp(move db: std.sync.Shared<std.sync.Mutex<vena.MemoryDb>>, move sessions: std.sync.Shared<std.sync.Mutex<vena.SessionStore>>, move queue: std.sync.Shared<std.sync.Mutex<vena.QueueStore>>): vena.AppFactory {\n    fn build() -> vena.App {\n        let a = vena.App.new()\n        a.with_layout(app.layout)\n        a.with_db(db.share())\n        a.with_sessions(sessions.share())\n        a.with_queue(queue.share())\n        app.routes_gen.register(mut a)\n        move a\n    }\n}\n\npub fn main() fails { std.sys.IoError, std.os.Errno } {\n    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MyApp(move vena.db_open(), move vena.sessions_open(), move vena.queue_open()) } {\n        let port_text: str = std.sys.Env.var(\"PORT\") ?? \"3000\"\n        let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()\n        vena_http.serve(vena_http.ServeConfig { port, workers: 8, static_dir: \"public\", static_prefix: \"/public/\" })?\n    }\n}\n")?
+    std.sys.Fs.make_dir_all("${name}/public")?
+    std.sys.write_text("${name}/public/style.css", "body { font-family: system-ui; margin: 2rem; }\n")?
+    std.sys.write_text("${name}/app/layout.blood", "namespace app\n\npub fn layout(ctx: vena.Context, move children: str) -> str {\n    \"<html><head><title>${name}</title></head><body>$${children}</body></html>\"\n}\n")?
+    std.sys.write_text("${name}/app/page.blood", "namespace app\n\npub fn page(ctx: vena.Context) -> str {\n    \"<h1>Hello from ${name}</h1>\"\n}\n")?
+    std.sys.write_text("${name}/app/api/health/route.blood", "namespace app.api.health\n\n@derive(std.Json)\npriv struct Health { ok: bool }\n\npub fn handler(ctx: vena.Context) -> vena.Response {\n    vena.json(200, Health { ok: true })\n}\n")?
+    std.sys.Stdio.eprintln("created ${name}/ — add \"${name}\" to workspace.blood members, then: vena gen ${name} && vena dev app.main ${name}")
+}
+
+priv fn build_cmd(entry: str, dir: str, out: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = try { std.path.parent(out)? } catch { _ => "" }
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { _ => () }
+    }
+    let cmd = std.sys.command("blood")
+    cmd.args = ["build", entry.clone(), "-o", out.clone()]
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, options)?
+    let status = child.wait()?
+    std.sys.Stdio.eprintln("vena build: ${entry} -> ${dir}/${out} (${status})")
+}
