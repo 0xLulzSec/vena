@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Vena interop demo</title>
+<h1>Notes from Vena, rendered by plain JS</h1>
+<ul id="notes"></ul>
+<script type="module">
+  import { createClient } from "../js/index.js";
+  const vena = createClient({ baseUrl: "http://127.0.0.1:3000" });
+  const notes = await vena.get("/api/notes");
+  document.querySelector("#notes").innerHTML =
+    notes.map((n) => `<li>${n.title}</li>`).join("");
+</script>

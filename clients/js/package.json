@@ -1,0 +1,10 @@
+{
+  "name": "@vena/client",
+  "version": "0.1.0",
+  "description": "Zero-dependency JS/TS client for Vena (full-stack framework in pure Blood)",
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": { ".": { "types": "./index.d.ts", "import": "./index.js" } },
+  "license": "MIT"
+}

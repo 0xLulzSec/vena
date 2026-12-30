@@ -1003,6 +1003,17 @@ On first run it migrates the `notes` table and seeds one note.
 routes produced by `vena gen`, served by `vena dev`, and compiled by
 `vena build` — kept in-tree so scaffold regressions are visible.
 
+## Working with other frameworks
+
+Vena is built to work with the stack you already have. The
+zero-dependency [`@vena/client`](clients/js/) JS/TS client, a typed
+client generator from OpenAPI (`clients/gen-client.mjs`), and thin
+adapters for **Next.js, React, Vue/Nuxt, Svelte/SvelteKit, and
+Angular** live in [`clients/`](clients/). Any backend (Laravel,
+Rails, Django, FastAPI, Phoenix, Nest) integrates over HTTP/JSON +
+OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
+[INTEROP.md](INTEROP.md).
+
 ## Architecture and design rules
 
 Vena's architecture was shaped by three facts about Blood 0.0.27,
