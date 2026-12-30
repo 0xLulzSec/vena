@@ -125,3 +125,29 @@ footer img { width: 38px; height: 38px; vertical-align: middle; margin-right: .6
   .stats, .grid { grid-template-columns: 1fr; }
   main { padding-top: 1.6rem; }
 }
+
+/* Responsive hardening: every page, every width */
+img, svg, video { max-width: 100%; height: auto; }
+main, .article, .hero, .card, .result { min-width: 0; }
+p, li, td, th, h1, h2, h3 { overflow-wrap: break-word; }
+:not(pre) > code { overflow-wrap: anywhere; }
+table { display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+pre { max-width: 100%; }
+@media (max-width: 900px) {
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .brand img { width: 104px; height: 34px; }
+  .topbar { gap: .7rem; padding: .55rem .8rem; }
+  main { padding-left: 1rem; padding-right: 1rem; }
+  .pager { flex-wrap: wrap; }
+  th, td { padding: .5rem .55rem; font-size: .92rem; }
+}
+@media (max-width: 560px) {
+  .sidebar { columns: 1; }
+  .stats { grid-template-columns: 1fr 1fr; }
+  h1 { font-size: 2.1rem; }
+  .article h1 { font-size: 1.9rem; }
+  h2 { font-size: 1.35rem; }
+  .lede { font-size: 1.05rem; }
+  .topnav a:nth-child(2) { display: none; }
+  .hero-actions .button { flex: 1 1 auto; text-align: center; }
+}
