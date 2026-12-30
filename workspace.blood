@@ -1,1 +1,1 @@
-Workspace { members: ["vena", "vena-http", "vena-cli", "example", "demo-app", "vena-sqlite", "vena-tls", "vena-postgres"] }
+Workspace { toolchain: "0.0.28", members: ["vena", "vena-http", "vena-cli", "example", "demo-app", "vena-sqlite", "vena-tls", "vena-postgres"] }
