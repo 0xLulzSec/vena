@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Vena — full-stack framework in pure Blood" width="560">
+  <img src="assets/logo-white.svg" alt="Vena — full-stack framework in pure Blood" width="560">
 </p>
 
 # Vena
