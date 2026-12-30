@@ -158,3 +158,24 @@ html, body { overflow-x: hidden; }
 .sidebar::-webkit-scrollbar, table::-webkit-scrollbar, pre::-webkit-scrollbar { width: 6px; height: 6px; }
 .sidebar::-webkit-scrollbar-thumb, table::-webkit-scrollbar-thumb, pre::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 999px; }
 .sidebar::-webkit-scrollbar-track, table::-webkit-scrollbar-track, pre::-webkit-scrollbar-track { background: transparent; }
+
+/* Encryption tools */
+.tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin: 1.4rem 0; }
+.tool-card { background: linear-gradient(180deg, var(--panel-2), var(--panel)); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.2rem; min-width: 0; }
+.tool-card h2 { margin: 0 0 1rem; font-size: 1.3rem; }
+.tool-card label { display: block; margin: .9rem 0 .35rem; color: var(--muted); font-size: .88rem; font-weight: 650; }
+.tool-card label:first-of-type { margin-top: 0; }
+.tool-card textarea, .tool-card input, .tool-card select, #snippet-lang {
+  width: 100%; box-sizing: border-box; background: var(--code); color: var(--text);
+  border: 1px solid var(--line); border-radius: 12px; padding: .7rem .85rem;
+  font: inherit; font-size: .95rem; outline: none;
+}
+.tool-card textarea { min-height: 84px; resize: vertical; font-family: "SFMono-Regular", Consolas, monospace; font-size: .88rem; }
+.tool-card textarea:focus, .tool-card input:focus, .tool-card select:focus, #snippet-lang:focus { border-color: var(--crimson); box-shadow: 0 0 0 3px rgba(220,31,58,.18); }
+.tool-row { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1rem; align-items: center; }
+.tool-row .button { flex: 1 1 auto; text-align: center; }
+.tool-out { margin-top: 1rem; font-family: "SFMono-Regular", Consolas, monospace; font-size: .82rem; color: #ffd7dc; overflow-wrap: anywhere; white-space: pre-wrap; }
+.tool-out:empty { display: none; }
+#snippet-lang { width: auto; flex: 1 1 220px; }
+#snippet-out { font-size: .84rem; }
+@media (max-width: 900px) { .tool-grid { grid-template-columns: 1fr; } }
