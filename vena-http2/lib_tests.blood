@@ -1,0 +1,38 @@
+namespace vena_http2
+
+test "h2 message maps to vena request" {
+    let msg = http.H2Message {
+        headers: [
+            http.H2Field.new(":method", "POST"),
+            http.H2Field.new(":path", "/api/notes?x=1"),
+            http.H2Field.new(":authority", "example.com"),
+            http.H2Field.new("content-type", "application/json"),
+        ],
+        body: std.bytes.of_str("{\"title\":\"hi\"}"),
+        trailers: [],
+    }
+    let req = to_request(msg) ?? vena.Request.new(.Get, "/")
+    assert req.method == .Post
+    assert req.path == "/api/notes"
+    assert req.http_version == "2"
+    assert req.body == "{\"title\":\"hi\"}"
+    assert req.headers.len() == 2
+}
+
+test "vena response maps to h2 message without connection headers" {
+    let resp = vena.Response.raw_json(201, "{\"ok\":true}")
+        .with_header("connection", "close")
+        .with_header("x-vena", "2")
+    let msg = to_message(resp, false)
+    assert msg.body.len() == 11
+    let names: Vec<str> = []
+    for field in msg.headers {
+        names.push(std.bytes.to_str(field.name.view_of()) ?? "")
+    }
+    assert names[0] == ":status"
+    let joined: str = ""
+    for n in names { joined.push(n); joined.push(",") }
+    assert !joined.contains("connection")
+    assert joined.contains("x-vena")
+    assert joined.contains("content-length")
+}

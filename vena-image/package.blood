@@ -1,0 +1,17 @@
+Package {
+    name: "vena_image"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["vena_img_*", "memcpy"]
+        common: Link {
+            c_sources: ["vendor/vena_image.c"]
+            include_dirs: ["vendor"]
+        }
+        linux: Link { libs: ["m"] }
+        macos: Link { libs: ["m"] }
+    }
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    deps: [
+        Dep { name: "vena", caps: [.Clock, .Fs, .Net] }
+    ]
+}

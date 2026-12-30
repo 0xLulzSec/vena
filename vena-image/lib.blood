@@ -1,0 +1,131 @@
+namespace vena_image
+
+// Image optimization for Vena: resize / thumbnail / convert via the
+// public-domain stb single-header libraries (vendor/, checksums in
+// README.md), compiled into the app binary. No external image service,
+// no ImageMagick process.
+//
+//   let thumb = vena_image.thumbnail(bytes, 320, 240, .Jpeg, 82)
+//   let info = vena_image.info(bytes)  // dimensions + format
+//
+// Handlers are stored functions and cannot carry the Image service,
+// so transform at upload/startup time (or in any needs { Image }
+// function) and serve the resulting bytes; img_response() builds the
+// cached Response for a /img?src=&w= style route from source bytes.
+
+pub shareable extern service Image {
+    fn info(@ptr data: [u8], len: i32, mut w: i32, mut h: i32, mut comp: i32) -> i32 = "vena_img_info"
+    fn transform(@ptr data: [u8], len: i32, mode: i32, tw: i32, th: i32, quality: i32, format: i32, mut out_len: i32) -> u64 = "vena_img_transform"
+    fn free(ptr: u64) = "vena_img_free"
+    fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+}
+
+pub enum Format { Png, Jpeg, Bmp }
+
+pub fn Format.content_type(f: Format) -> str {
+    match f { .Png => "image/png", .Jpeg => "image/jpeg", .Bmp => "image/bmp" }
+}
+
+priv fn Format.code(f: Format) -> i32 {
+    match f { .Png => 0, .Jpeg => 1, .Bmp => 2 }
+}
+
+pub struct Info {
+    width: u64,
+    height: u64,
+    channels: u64,
+    format: str,
+}
+
+priv fn sniff(bytes: Vec<u8>) -> str {
+    if bytes.len() >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 { return "png" }
+    if bytes.len() >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 { return "jpeg" }
+    if bytes.len() >= 6 && bytes[0] == 71 && bytes[1] == 73 && bytes[2] == 70 { return "gif" }
+    if bytes.len() >= 12 && bytes[0] == 82 && bytes[1] == 73 && bytes[8] == 87 && bytes[9] == 69 { return "webp" }
+    if bytes.len() >= 2 && bytes[0] == 66 && bytes[1] == 77 { return "bmp" }
+    "unknown"
+}
+
+pub fn info(bytes: Vec<u8>) -> Option<Info> needs { Image } {
+    let w: i32 = 0
+    let h: i32 = 0
+    let comp: i32 = 0
+    if Image.info(bytes, bytes.len().to_i32(), mut w, mut h, mut comp) == 0 { return .None }
+    .Some(Info { width: w.to_u64(), height: h.to_u64(), channels: comp.to_u64(), format: sniff(bytes) })
+}
+
+priv fn run(bytes: Vec<u8>, mode: i32, tw: u64, th: u64, format: Format, quality: u64) -> Option<Vec<u8>> needs { Image } {
+    let out_len: i32 = 0
+    let q: u64 = if quality == 0 { 82 } else if quality > 100 { 100 } else { quality }
+    let ptr: u64 = Image.transform(bytes, bytes.len().to_i32(), mode, tw.to_i32(), th.to_i32(), q.to_i32(), format.code(), mut out_len)
+    if ptr == 0 || out_len <= 0 { return .None }
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < out_len.to_u64() { buf.push(0); i += 1 }
+    let _ = Image.memcpy(mut buf, ptr, out_len.to_u64())
+    Image.free(ptr)
+    .Some(buf)
+}
+
+// Exact resize (aspect may change).
+pub fn resize(bytes: Vec<u8>, width: u64, height: u64, format: Format, quality: u64) -> Option<Vec<u8>> needs { Image } {
+    run(bytes, 0, width, height, format, quality)
+}
+
+// Resize to width, keep aspect ratio (responsive variants).
+pub fn resize_width(bytes: Vec<u8>, width: u64, format: Format, quality: u64) -> Option<Vec<u8>> needs { Image } {
+    run(bytes, 1, width, 0, format, quality)
+}
+
+// Center-crop to aspect, then resize: classic thumbnail.
+pub fn thumbnail(bytes: Vec<u8>, width: u64, height: u64, format: Format, quality: u64) -> Option<Vec<u8>> needs { Image } {
+    run(bytes, 2, width, height, format, quality)
+}
+
+// Same dimensions, new format/quality.
+pub fn convert(bytes: Vec<u8>, format: Format, quality: u64) -> Option<Vec<u8>> needs { Image } {
+    run(bytes, 3, 0, 0, format, quality)
+}
+
+// Width variants for srcset: [(width, bytes), ...], skipping failures.
+pub fn variants(bytes: Vec<u8>, widths: Vec<u64>, format: Format, quality: u64) -> Vec<(u64, Vec<u8>)> needs { Image } {
+    let out: Vec<(u64, Vec<u8>)> = []
+    for w in widths {
+        match resize_width(bytes.clone(), w, format, quality) {
+            .Some(v) => out.push((w, v)),
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn query_u64(ctx: vena.Context, name: str, fallback: u64) -> u64 {
+    match ctx.query(name) {
+        .Some(v) => std.num.parse_u64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+// Route helper for /img?w=320&h=240&fmt=jpeg&q=82 (h optional: aspect
+// kept; fmt png|jpeg|bmp). Call from any needs { Image } code path
+// that has the source bytes; response carries immutable cache headers
+// so CDNs/browsers cache each variant URL.
+pub fn img_response(ctx: vena.Context, src: Vec<u8>) -> vena.Response needs { Image } {
+    let w: u64 = query_u64(ctx, "w", 0)
+    let h: u64 = query_u64(ctx, "h", 0)
+    let q: u64 = query_u64(ctx, "q", 82)
+    let fmt_text: str = ctx.query("fmt") ?? "jpeg"
+    let format: Format = if fmt_text == "png" { .Png } else if fmt_text == "bmp" { .Bmp } else { .Jpeg }
+    let result: Option<Vec<u8>> = if w > 0 && h > 0 {
+        thumbnail(src, w, h, format, q)
+    } else if w > 0 {
+        resize_width(src, w, format, q)
+    } else {
+        convert(src, format, q)
+    }
+    match result {
+        .Some(bytes) => vena.Response.bytes(200, format.content_type(), bytes)
+            .with_header("Cache-Control", "public, max-age=31536000, immutable"),
+        .None => vena.Response.error(415, "unsupported or corrupt image"),
+    }
+}

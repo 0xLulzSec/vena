@@ -81,3 +81,19 @@ test "scram rfc7677 vector" {
     assert final == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
     assert scram_verify_server(state, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
 }
+
+test "ssl request encoding and read op routing" {
+    let req: Vec<u8> = encode_ssl_request()
+    assert req.len() == 8
+    assert req[3] == 8
+    assert req[4] == 4 && req[5] == 210 && req[6] == 22 && req[7] == 47
+    assert is_read_op("find") && is_read_op("all") && is_read_op("where") && is_read_op("count")
+    assert !is_read_op("insert") && !is_read_op("update") && !is_read_op("delete") && !is_read_op("bogus")
+}
+
+test "resolve host passthrough" {
+    provide { std.sys.Dns.Live } {
+        assert resolve_host("127.0.0.1") == .Some("127.0.0.1")
+        assert resolve_host("localhost") == .Some("localhost")
+    }
+}

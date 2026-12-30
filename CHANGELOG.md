@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.3.0 — roadmap complete
+
+- HTTP/2 adapter `vena-http2`: h2c prior-knowledge and HTTPS ALPN
+  h2, both verified live (CA-checked curl).
+- Reader pools for SQLite (WAL) and Postgres behind the same DB
+  actor protocol; Postgres hostname DNS, sslmode
+  disable/prefer/require TLS (verified against pg_stat_ssl), pool.
+- Cluster channel fan-out across processes (TCP peer sync,
+  presence merge, dedup) and persistent queues (append-only event
+  log, restart-safe delay/retry/dead-letter).
+- Image optimization `vena-image` (stb): resize, thumbnail,
+  convert, srcset variants, /img route helper.
+- Multi-model admin (guard, pagination, search, 422 validation);
+  LiveView per-node diffs, form submit and debounced input binding.
+- Core caps are now Clock/Fs/Net (cluster sockets, queue files);
+  all package edges grant them. 75/75 tests green on Blood 0.0.28.
+
+
 ## v0.2.1 — packaging fix
 
 - `vena` declares `caps: [.Clock]` (for `vena.unix_now`) and every

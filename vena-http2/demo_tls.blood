@@ -1,0 +1,13 @@
+namespace vena_http2.demo_tls
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, tls.Error, tls.ServerConfigError } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, vena_http2.demo.DemoApp(move vena.db_open()) } {
+        let port_text: str = std.sys.Env.var("PORT") ?? "18444"
+        let port: u16 = (std.num.parse_u64(port_text) ?? 18444).to_u16()
+        vena_http2.serve_h2_tls(vena_http2.H2Config2 {
+            port, workers: 4,
+            cert_path: std.sys.Env.var("CERT_PATH") ?? "cert.pem",
+            key_path: std.sys.Env.var("KEY_PATH") ?? "key.pem",
+        })?
+    }
+}

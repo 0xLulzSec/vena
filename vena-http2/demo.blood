@@ -1,0 +1,27 @@
+namespace vena_http2.demo
+
+pub fn health(ctx: vena.Context) -> vena.Response {
+    vena.Response.raw_json(200, "{\"ok\":true,\"framework\":\"vena\",\"http\":2}")
+}
+
+pub fn home(ctx: vena.Context) -> str {
+    "<h1>Vena over HTTP/2</h1>"
+}
+
+pub layer DemoApp(move db: std.sync.Shared<std.sync.Mutex<vena.MemoryDb>>): vena.AppFactory {
+    fn build() -> vena.App {
+        let a = vena.App.new()
+        a.with_db(db.share())
+        a.page("/", vena_http2.demo.home)
+        a.get("/api/health", vena_http2.demo.health)
+        move a
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.Disabled, DemoApp(move vena.db_open()) } {
+        let port_text: str = std.sys.Env.var("PORT") ?? "18096"
+        let port: u16 = (std.num.parse_u64(port_text) ?? 18096).to_u16()
+        vena_http2.serve_h2c(vena_http2.H2Config2 { port, workers: 4 })?
+    }
+}

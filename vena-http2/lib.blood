@@ -1,0 +1,284 @@
+namespace vena_http2
+
+// HTTP/2 server adapter for Vena, on Blood's official pkg/http
+// H2Socket (buffered whole-message mode). Two entry points:
+//   serve_h2c     cleartext prior-knowledge h2c
+//   serve_h2_tls  TLS 1.3 ALPN ["h2", "http/1.1"] via http.accept_tls;
+//                 h2 streams served here, http/1.1 peers closed
+//                 (run vena-tls for HTTP/1.1 HTTPS).
+// Worker pool like vena_http: each worker builds its own App via
+// vena.AppFactory. WARNING: Blood TLS/crypto pre-alpha, UNAUDITED.
+
+pub struct H2Config2 {
+    port: u16 = 3000,
+    workers: u64 = 8,
+    static_dir: str = "",
+    static_prefix: str = "/public/",
+    deadline_ms: u64 = 30000,
+    cert_pem: str = "",
+    key_pem: str = "",
+    cert_path: str = "",
+    key_path: str = "",
+    server_names: Vec<str> = ["localhost"],
+}
+
+pub fn to_request(msg: http.H2Message) -> Option<vena.Request> {
+    let method_text: str = ""
+    let path: str = ""
+    let authority: str = ""
+    let headers: Vec<(str, str)> = []
+    for field in msg.headers {
+        let name: str = std.bytes.to_str(field.name.view_of()) ?? ""
+        let value: str = std.bytes.to_str(field.value.view_of()) ?? ""
+        match name {
+            ":method" => method_text = value.clone(),
+            ":path" => path = value.clone(),
+            ":authority" => authority = value.clone(),
+            ":scheme" => (),
+            _ => {
+                if !name.starts_with(":") {
+                    headers.push((name.clone(), value.clone()))
+                }
+            }
+        }
+    }
+    let method = vena_http.parse_method(method_text) ?? return .None
+    if path.is_empty() { return .None }
+    let req = vena.Request.new(method, path)
+    req.http_version = "2"
+    if !authority.is_empty() {
+        headers.push(("host", authority.clone()))
+    }
+    req.headers = headers
+    req.body = std.bytes.to_str(msg.body.view_of()) ?? ""
+    .Some(req)
+}
+
+pub fn to_message(resp: vena.Response, head_only: bool) -> http.H2Message {
+    let body: Vec<u8> = if resp.bytes.len() > 0 {
+        resp.bytes.clone()
+    } else {
+        std.bytes.of_str(resp.body)
+    }
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":status", "${resp.status}"),
+        http.H2Field.new("content-type", resp.content_type.clone()),
+    ]
+    for pair in resp.headers {
+        let lower: str = pair.0.lower()
+        if lower == "connection" || lower == "keep-alive" || lower == "transfer-encoding"
+            || lower == "content-length" || lower == "content-type" {
+            continue
+        }
+        headers.push(http.H2Field.new(lower, pair.1.clone()))
+    }
+    let no_body: bool = resp.status == 204 || resp.status == 304
+        || (resp.status >= 100 && resp.status < 200)
+    if !no_body {
+        headers.push(http.H2Field.new("content-length", "${body.len()}"))
+    }
+    http.H2Message {
+        headers,
+        body: if head_only || no_body { [] } else { body },
+        trailers: [],
+    }
+}
+
+pub fn serve_h2c(config: H2Config2)
+    needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.os.Errno, std.sys.IoError } {
+    let listener = std.os.tcp_listen(0, config.port, 128)?
+    defer std.os.close_quiet(move listener)
+    let workers: u64 = if config.workers == 0 { 1 } else { config.workers }
+    let queue = std.sync.Channel.new<std.os.Fd>(workers * 16)
+    defer std.sync.Channel.close_drain(move queue, { move conn => std.os.close_quiet(move conn) })
+    std.sys.Stdio.eprintln("vena listening on h2c://0.0.0.0:${config.port} (${workers} workers, HTTP/2 prior knowledge)")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let i: u64 = 0
+        while i < workers {
+            tasks.push(fork { worker_loop(queue, config.clone(), false) })
+            i += 1
+        }
+        while true {
+            let conn = try { std.os.accept(listener)? } catch { _ => continue }
+            match move queue.send(move conn) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => std.os.close_quiet(move item),
+                .Err(.Closed { item }) => std.os.close_quiet(move item),
+            }
+        }
+        for task in move tasks { task.join_ok() }
+    }
+}
+
+pub fn serve_h2_tls(config: H2Config2)
+    needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.os.Errno, std.sys.IoError, tls.Error, tls.ServerConfigError } {
+    let resolved = resolve_pem(config)?
+    let probe = open_identity(resolved)?
+    tls.Tls.close_server(move probe)
+    let listener = std.os.tcp_listen(0, resolved.port, 128)?
+    defer std.os.close_quiet(move listener)
+    let workers: u64 = if resolved.workers == 0 { 1 } else { resolved.workers }
+    let queue = std.sync.Channel.new<std.os.Fd>(workers * 16)
+    defer std.sync.Channel.close_drain(move queue, { move conn => std.os.close_quiet(move conn) })
+    std.sys.Stdio.eprintln("vena listening on https://0.0.0.0:${resolved.port} (${workers} workers, TLS 1.3, ALPN h2)")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let i: u64 = 0
+        while i < workers {
+            tasks.push(fork { worker_loop(queue, resolved.clone(), true) })
+            i += 1
+        }
+        while true {
+            let conn = try { std.os.accept(listener)? } catch { _ => continue }
+            match move queue.send(move conn) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => std.os.close_quiet(move item),
+                .Err(.Closed { item }) => std.os.close_quiet(move item),
+            }
+        }
+        for task in move tasks { task.join_ok() }
+    }
+}
+
+priv fn deadline(config: H2Config2) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + config.deadline_ms * 1000000
+}
+
+priv fn resolve_pem(config: H2Config2) -> H2Config2 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = config.clone()
+    if !config.cert_path.is_empty() {
+        out.cert_pem = std.bytes.to_str(std.sys.Fs.read(config.cert_path)?) ?? ""
+    }
+    if !config.key_path.is_empty() {
+        out.key_pem = std.bytes.to_str(std.sys.Fs.read(config.key_path)?) ?? ""
+    }
+    out
+}
+
+priv fn open_identity(config: H2Config2) -> tls.Server
+    needs { tls.Tls } fails { tls.Error, tls.ServerConfigError } {
+    let identity = tls.ServerIdentity.from_pem(
+        std.bytes.of_str(config.cert_pem),
+        std.bytes.of_str(config.key_pem),
+        config.server_names.clone(),
+    )?
+    tls.Tls.open_server(tls.ServerConfig {
+        identities: [identity],
+        fallback: .Some(0),
+        alpn: ["h2", "http/1.1"],
+    })?
+}
+
+priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: H2Config2, use_tls: bool)
+    needs { vena.AppFactory, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let app = vena.AppFactory.build()
+    let server_opt: Option<tls.Server> = if use_tls { try open_identity(config) } else { .None }
+    if use_tls && server_opt is .None {
+        std.sys.Stdio.eprintln("vena-http2: worker failed to open TLS identity")
+        match move server_opt {
+            .Some(server) => tls.Tls.close_server(move server),
+            .None => (),
+        }
+        app.close()
+        return
+    }
+    let running: bool = true
+    while running {
+        let received: Option<std.os.Fd> = try { .Some(queue.recv()?) } catch { _ => .None }
+        match move received {
+            .Some(conn) => server_opt = handle_conn(app, move server_opt, config, use_tls, move conn),
+            .None => running = false,
+        }
+    }
+    match move server_opt {
+        .Some(server) => tls.Tls.close_server(move server),
+        .None => (),
+    }
+    app.close()
+}
+
+priv fn handle_conn(app: vena.App, move server_opt: Option<tls.Server>, config: H2Config2, use_tls: bool, move conn: std.os.Fd) -> Option<tls.Server>
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } {
+    if use_tls {
+        let server = match move server_opt {
+            .Some(s) => s,
+            .None => {
+                std.os.close_quiet(move conn)
+                return .None
+            }
+        }
+        let negotiated = try {
+            http.accept_tls(move conn, server, http.H2Config {}, deadline(config))?
+        } catch {
+            _ => return .Some(move server)
+        }
+        match move negotiated {
+            .Http2 { peer } => serve_socket(app, config, move peer),
+            .Http1 { peer } => {
+                std.sys.Stdio.eprintln("vena-http2: http/1.1 ALPN peer closed (use vena-tls for HTTP/1.1 HTTPS)")
+                peer.close()
+            }
+        }
+        return .Some(move server)
+    }
+    let socket = try {
+        http.H2Socket.accept(move conn, http.H2Config {})?
+    } catch {
+        _ => return move server_opt
+    }
+    serve_socket(app, config, move socket)
+    move server_opt
+}
+
+priv fn serve_socket(app: vena.App, config: H2Config2, move socket: http.H2Socket)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    let served: u64 = 0
+    while served < 1000 {
+        let event = try {
+            socket.next(deadline(config))?
+        } catch {
+            _ => break
+        }
+        let ev = event ?? break
+        match move ev {
+            .Message { stream, message } => {
+                let resp = dispatch(app, config, move message)
+                let head_only: bool = resp.1
+                let _ = try { socket.respond(stream, to_message(resp.0, head_only))? } catch { _ => () }
+                let flushed: bool = try {
+                    socket.flush(deadline(config))?
+                    true
+                } catch { _ => false }
+                if !flushed { break }
+                served += 1
+            },
+            .Informational { .. } => (),
+            .Reset { .. } => (),
+            .GoAway { .. } => break,
+        }
+    }
+    socket.close()
+}
+
+priv fn dispatch(app: vena.App, config: H2Config2, move message: http.H2Message) -> (vena.Response, bool)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let req = to_request(message) ?? return (vena.Response.error(400, "bad http/2 request"), false)
+    let head_only: bool = req.method == .Head
+    if req.method == .Get || req.method == .Head {
+        let path = vena_http.static_path(config.static_dir, config.static_prefix, req.path)
+        if path is .Some(file) {
+            let bytes = try { std.sys.Fs.read(file)? } catch {
+                _ => return (vena.Response.error(404, "not found"), head_only)
+            }
+            let resp = vena.Response.bytes(200, vena_http.content_type_for(file), bytes)
+            return (resp.with_header("cache-control", "public, max-age=3600"), head_only)
+        }
+    }
+    if req.method == .Head {
+        req.method = .Get
+    }
+    (app.handle_at(move req, vena.unix_now()), head_only)
+}

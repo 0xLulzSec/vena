@@ -1,0 +1,101 @@
+namespace vena_image
+
+priv fn push_u32(mut buf: Vec<u8>, v: u64) {
+    buf.push((v % 256).to_u8())
+    buf.push(((v / 256) % 256).to_u8())
+    buf.push(((v / 65536) % 256).to_u8())
+    buf.push(((v / 16777216) % 256).to_u8())
+}
+
+priv fn push_u16(mut buf: Vec<u8>, v: u64) {
+    buf.push((v % 256).to_u8())
+    buf.push(((v / 256) % 256).to_u8())
+}
+
+// Uncompressed 24-bit BMP gradient, bottom-up rows padded to 4 bytes.
+priv fn make_bmp(w: u64, h: u64) -> Vec<u8> {
+    let row: u64 = ((w * 3 + 3) / 4) * 4
+    let pixels: u64 = row * h
+    let buf: Vec<u8> = []
+    buf.push(66); buf.push(77)
+    push_u32(mut buf, 54 + pixels)
+    push_u16(mut buf, 0); push_u16(mut buf, 0)
+    push_u32(mut buf, 54)
+    push_u32(mut buf, 40)
+    push_u32(mut buf, w); push_u32(mut buf, h)
+    push_u16(mut buf, 1); push_u16(mut buf, 24)
+    push_u32(mut buf, 0); push_u32(mut buf, pixels)
+    push_u32(mut buf, 2835); push_u32(mut buf, 2835)
+    push_u32(mut buf, 0); push_u32(mut buf, 0)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            buf.push((x * 255 / w).to_u8())
+            buf.push((y * 255 / h).to_u8())
+            buf.push(128)
+            x += 1
+        }
+        let pad: u64 = row - w * 3
+        let p: u64 = 0
+        while p < pad { buf.push(0); p += 1 }
+        y += 1
+    }
+    buf
+}
+
+test "info reads dimensions and format" {
+    provide { Image } {
+        let bmp = make_bmp(64, 48)
+        let found = info(bmp)
+        assert found.is_some()
+        let meta = found ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        assert meta.width == 64 && meta.height == 48 && meta.format == "bmp"
+        assert info([1, 2, 3]).is_none()
+    }
+}
+
+test "resize, width variant, thumbnail, convert verify output dimensions" {
+    provide { Image } {
+        let bmp = make_bmp(64, 48)
+
+        let exact = resize(bmp.clone(), 32, 32, .Png, 82) ?? []
+        let exact_meta = info(exact.clone()) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        assert exact_meta.width == 32 && exact_meta.height == 32 && exact_meta.format == "png"
+
+        let wide = resize_width(bmp.clone(), 16, .Jpeg, 80) ?? []
+        let wide_meta = info(wide.clone()) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        assert wide_meta.width == 16 && wide_meta.height == 12 && wide_meta.format == "jpeg"
+
+        let thumb = thumbnail(bmp.clone(), 20, 20, .Png, 82) ?? []
+        let thumb_meta = info(thumb) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        assert thumb_meta.width == 20 && thumb_meta.height == 20
+
+        let converted = convert(bmp.clone(), .Jpeg, 90) ?? []
+        let conv_meta = info(converted) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        assert conv_meta.width == 64 && conv_meta.height == 48 && conv_meta.format == "jpeg"
+
+        let set = variants(bmp, [48, 24, 12], .Jpeg, 75)
+        assert set.len() == 3 && set[0].0 == 48 && set[2].1.len() > 0
+    }
+}
+
+test "img_response honours w/h/fmt query and cache headers" {
+    provide { Image } {
+        let bmp = make_bmp(64, 48)
+        let req = vena.Request.new(.Get, "/img?src=photo.bmp&w=20&h=20&fmt=png&q=85")
+        let ctx = vena.Context { request: req }
+        let resp = img_response(ctx, bmp)
+        assert resp.status == 200 && resp.content_type == "image/png"
+        assert resp.headers.len() == 1 && resp.headers[0].0 == "Cache-Control"
+        let meta = info(resp.bytes) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        assert meta.width == 20 && meta.height == 20
+        let vena.Context { request, params, db, sessions, queue, db_actor, channels, admin, security, now } = move ctx
+        match move db { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+        match move sessions { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+        match move queue { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+        match move db_actor { .Some(h) => std.sync.Sink.release(move h), .None => () }
+        match move channels { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+        match move security { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+    }
+}

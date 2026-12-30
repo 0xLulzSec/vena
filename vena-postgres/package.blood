@@ -2,8 +2,11 @@ Package {
     name: "vena_postgres"
     version: "0.1.0"
     ffi: Ffi {}
-    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     deps: [
-        Dep { name: "vena", caps: [.Clock] }
+        Dep { name: "vena", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
 }

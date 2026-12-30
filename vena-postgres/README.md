@@ -1,7 +1,7 @@
 # vena-postgres
 
 Pure Blood Postgres driver for [Vena](../README.md): wire protocol over
-std sockets, no FFI, no libpq.
+std sockets, no libpq. (TLS uses Blood's `tls.awslc` backend via FFI.)
 
 - Auth: trust, cleartext, MD5 (pure Blood MD5), SCRAM-SHA-256
   (std.crypto SHA-256/HMAC, server signature verified).
@@ -11,20 +11,36 @@ std sockets, no FFI, no libpq.
   calling `ctx.sqlite_insert(...)` etc. unchanged.
 - Migrations reuse `vena.Migration`; `integer primary key` becomes
   `bigserial primary key`.
+- Host may be a DNS hostname or IPv4 literal (`std.sys.Dns` resolver).
+- TLS: `sslmode: "disable" | "prefer"` (default; SSLRequest, plain if
+  the server declines) `| "require"` (fail if declined).
+  `sslrootcert` is a PEM CA file; empty uses the system roots.
+  `sslservername` overrides SNI/name checking (default: host).
+  `conn.tls` reports whether the connection is encrypted.
+- Reader pool: `run_pool(requests, config, readers)` opens one writer
+  + N reader connections and routes read ops (find/all/where/count)
+  round-robin to readers, writes to the writer.
+
+Setup: grant `allow_ffi: true` on the `vena_postgres` dep edge, add a
+direct `tls.awslc` dep (same caps), and provide the TLS layers at the
+root:
 
 ```blood
-provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks,
+          tls.awslc.Sys, tls.awslc.Live } {
     let config = vena_postgres.Config {
-        host: "127.0.0.1", port: 5432,
+        host: "db.example.com", port: 5432,
         user: "vena", password: "...", database: "vena_app",
+        sslmode: "require", sslrootcert: "ca.pem",
     }
     let conn = match move vena_postgres.connect(config) {
         .Some(c) => move c,
         .None => return,
     }
     let _ = vena_postgres.migrate(mut conn, [migration])
-    // fork vena_postgres.run_actor(requests, move conn), wire the sink
-    // into the app with app.with_db_actor(sink) — same as SQLite.
+    // fork vena_postgres.run_actor(requests, move conn), or
+    // fork vena_postgres.run_pool(requests, config, 4) for a pool;
+    // wire the sink into the app with app.with_db_actor(sink).
 }
 ```
 
@@ -32,7 +48,8 @@ Direct use without the actor: `query`, `exec_sql`, `insert`, `find`,
 `all`, `where_eq`, `update`, `delete`, `count`, `close`. Errors land in
 `conn.error` as `SEVERITY SQLSTATE: message`; `QueryResult.ok` is false.
 
-Limits: one connection per actor (operations serialize), IPv4/localhost
-hosts only (no DNS), no TLS to Postgres yet, no prepared-statement
-cache, no COPY/LISTEN/NOTIFY, text-format results mapped by type OID
-(bool/int/float/numeric, everything else text).
+Limits: IPv4 only after DNS resolution (IPv6-only hosts unsupported),
+Blood TLS is pre-alpha/unaudited upstream, `prefer` does not retry
+plain if the TLS handshake itself fails, no client certificates, no
+prepared-statement cache, no COPY/LISTEN/NOTIFY, text-format results
+mapped by type OID (bool/int/float/numeric, everything else text).
