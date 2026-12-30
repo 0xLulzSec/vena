@@ -1,5 +1,1 @@
-# Sponsorship channels will be enabled when the repository is published.
-# Uncomment and fill in once accounts exist:
-# github: [your-github-username]
-# open_collective: vena
-# custom: ["https://example.com/sponsor-vena"]
+github: [prisma-ui]

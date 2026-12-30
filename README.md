@@ -1215,10 +1215,8 @@ Sponsors get: a logo/name in this README and release notes, priority
 input on roadmap ordering, and the knowledge that a native, batteries-
 included Blood framework exists because they backed it early.
 
-Sponsorship channels (GitHub Sponsors / Open Collective) will be
-linked here as soon as the repository is published; until then, open
-an issue or discussion titled "Sponsorship" and the maintainers will
-set it up with you directly. Companies evaluating Vena for production
+Sponsor via [GitHub Sponsors](https://github.com/sponsors/prisma-ui),
+or open an issue titled "Sponsorship" to arrange something else. Companies evaluating Vena for production
 use are especially welcome to sponsor the Postgres driver, TLS, and
 security-audit work on the roadmap.
 
