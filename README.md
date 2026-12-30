@@ -1215,7 +1215,7 @@ verified:
 Known limits today:
 
 - Apps can fetch Vena as a git-tagged package
-  (`blood pkg add github:0xLulzSec/vena@v0.2.0 --path vena`, same for
+  (`blood pkg add github:0xLulzSec/vena@v0.2.1 --path vena`, same for
   `vena-http`); the in-repo workspace remains the development setup.
 - SSE is batch-formatted. Channels/LiveView broadcast within one
   process (no Redis/cluster fan-out yet); LiveView diffs are

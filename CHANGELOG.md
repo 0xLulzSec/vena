@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.1 — packaging fix
+
+- `vena` declares `caps: [.Clock]` (for `vena.unix_now`) and every
+  adapter grants it on the `vena` edge, so standalone apps fetched
+  by git tag check cleanly. Found by building a standalone app
+  against the v0.2.0 tag.
+
+
 ## v0.2.0 — roadmap batch
 
 - Codegen v2: per-method `route.blood` exports (`get`/`post`/…,
