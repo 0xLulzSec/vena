@@ -34,8 +34,15 @@ pub struct ChannelStore {
     cluster_seq: u64 = 0,
     cluster_seen: Vec<str> = [],
     cluster_outbox: Vec<str> = [],
-    // (node, topic, who) presence announced by peer nodes.
-    remote_presence: Vec<(str, str, str)> = [],
+    // Shared secret for frame auth (empty = unauthenticated, private
+    // network only) and remote-presence TTL in seconds (0 = no expiry).
+    cluster_secret: str = "",
+    cluster_presence_ttl: u64 = 30,
+    // (node, topic, who, last_seen_unix) presence announced by peers;
+    // last_seen 0 = stamped by a clock-less legacy receive, never expires.
+    remote_presence: Vec<(str, str, str, u64)> = [],
+    // (node, last_seen_unix) of the newest authenticated frame per peer.
+    cluster_peer_seen: Vec<(str, u64)> = [],
     presence_topics: Vec<str> = [],
 }
 
@@ -125,9 +132,7 @@ priv fn cluster_queue_presence(mut store: ChannelStore, topic: str) {
     store.cluster_seq += 1
     let id: str = "${store.node_id}:${store.cluster_seq}"
     store.cluster_seen.push(id.clone())
-    let parts: Vec<str> = []
-    for user in local { parts.push(std.json.encode<str>(user)) }
-    store.cluster_outbox.push("{\"kind\":\"presence\",\"id\":${std.json.encode<str>(id)},\"node\":${std.json.encode<str>(store.node_id)},\"topic\":${std.json.encode<str>(topic)},\"data\":\"\",\"users\":[${std.text.join(parts, ",")}]}")
+    store.cluster_outbox.push(cluster_frame_json(store.cluster_secret, "presence", id, store.node_id, topic, "", local))
 }
 
 // Register one connection. Returns its subscriber id (0 is never used).
@@ -218,7 +223,7 @@ pub fn channels_publish(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>,
             store.cluster_seq += 1
             let id: str = "${store.node_id}:${store.cluster_seq}"
             store.cluster_seen.push(id.clone())
-            store.cluster_outbox.push("{\"kind\":\"pub\",\"id\":${std.json.encode<str>(id)},\"node\":${std.json.encode<str>(store.node_id)},\"topic\":${std.json.encode<str>(topic)},\"data\":${std.json.encode<str>(message)},\"users\":[]}")
+            store.cluster_outbox.push(cluster_frame_json(store.cluster_secret, "pub", id, store.node_id, topic, message, []))
         }
         delivered
     })
@@ -625,4 +630,70 @@ pub fn App.channels_handle(app: App) -> Option<std.sync.Shared<std.sync.Mutex<Ch
         .Some(handle) => .Some(handle.share()),
         .None => .None,
     }
+}
+
+// --- Server-Sent Events (long-lived push) ---
+//
+// Registration: app.sse("/events/notes", "notes") or with route
+// params app.sse("/events/{room}", "room:{room}"). Adapters
+// (vena_http, vena_http2) keep the connection open, subscribe it
+// to the topic, and stream every channels.publish envelope as an
+// SSE `data:` frame, with periodic `: heartbeat` comments so
+// proxies/browsers keep the stream alive and dead peers surface
+// as write failures. An optional GET handler on the same pattern
+// returning Response.sse([...]) supplies the initial batch.
+
+pub fn App.sse(mut app: App, pattern: str, topic: str) {
+    app.sse_routes.push(SseRoute { pattern: pattern.clone(), topic: topic.clone() })
+}
+
+// Topic for a registered SSE route matching this request, with
+// {param} placeholders in the topic template filled from the
+// route params. .None when no SSE route matches.
+pub fn App.sse_topic(app: App, request: Request) -> Option<str> {
+    let i: u64 = 0
+    while i < app.sse_routes.len() {
+        let route = app.sse_routes[i].clone()
+        let params = match_pattern(route.pattern, request.path)
+        if params is .Some(found) {
+            let topic: str = route.topic.clone()
+            for pair in found {
+                topic = std.text.replace(topic, "{${pair.0}}", pair.1)
+            }
+            if topic.is_empty() { return .None }
+            return .Some(topic)
+        }
+        i += 1
+    }
+    .None
+}
+
+// Join one subscriber (WS or SSE connection) to a topic.
+pub fn App.subscribe_topic(app: App, id: u64, topic: str) -> bool {
+    match app.channels {
+        .Some(channels) => channels_join(channels, id, topic),
+        .None => false,
+    }
+}
+
+// One SSE frame for a channels envelope (or any payload): each
+// line becomes its own data: line, blank line terminates.
+pub fn sse_frame(data: str) -> str {
+    let out: str = ""
+    for line in data.split("\n") {
+        out.push("data: ${line}\n")
+    }
+    out.push("\n")
+    out
+}
+
+// Periodic keep-alive comment (ignored by EventSource, keeps
+// intermediaries from idling the connection out).
+pub fn sse_heartbeat() -> str {
+    ": heartbeat\n\n"
+}
+
+// First frame on a stream with no handler-supplied initial batch.
+pub fn sse_hello(topic: str) -> str {
+    "event: hello\ndata: {\"type\":\"hello\",\"topic\":${std.json.encode<str>(topic)}}\n\n"
 }

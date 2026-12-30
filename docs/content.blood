@@ -497,9 +497,9 @@ vena_image.variants(bytes, [320, 640, 1280], .Jpeg, 82)</code></pre>
 PORT=3000 DB_PATH=/data/app.db ./dist/app</code></pre>
 <p>Static assets are served by the app itself. The SQLite file plus its <code>-wal</code> and <code>-shm</code> companions are state; back them up like any database file, preferably with SQLite-aware snapshots.</p>
 <h2>Fetch Vena as a package</h2>
-<pre><code>blood pkg add github:0xLulzSec/vena@v0.3.0 --path vena --name vena --caps Clock,Fs,Net
+<pre><code>blood pkg add github:0xLulzSec/vena@v0.3.0 --path vena --name vena --caps Clock,Fs,Net --allow-ffi
 blood pkg add github:0xLulzSec/vena@v0.3.0 --path vena-http --name vena_http \
-  --caps Clock,Env,Fs,Net,Stdio --allow-ffi</code></pre>
+  --caps Clock,Env,Fs,Net,Scheduler,Stdio --allow-ffi</code></pre>
 <p>Capability grants are explicit. Core <code>vena</code> needs Clock, Fs, and Net for cluster sockets and persistent queue files; adapters ask only for what they use.</p>
 <h2>TLS shape</h2>
 <ul>

@@ -7,6 +7,13 @@ namespace vena_tls
 // tls.Server from the configured PEM identity (tls.Server is linear
 // and cannot cross threads).
 //
+// WebSocket upgrade (wss://) is handled in-stream: echo handler,
+// channels join/track/publish commands, PubSub broadcasts and
+// LiveView patches behave like vena_http's ws, over TLS. A wss
+// connection pins its worker for its lifetime (tls.io.Stream is
+// linear and cannot be handed to another task); other workers
+// keep serving.
+//
 // WARNING: Blood TLS is early pre-alpha and UNAUDITED upstream.
 // Do not use in production yet; see README/interop notes.
 
@@ -163,6 +170,10 @@ priv fn serve_stream(app: vena.App, config: TlsConfig, move stream: tls.io.Strea
         if split is .Some(parts) {
             buffer = parts.1.clone()
             let req = parts.0.clone()
+            if vena_http.is_ws_upgrade(req) {
+                handle_ws_tls(app, config, move cur, req, buffer.clone())
+                return
+            }
             let close_after: bool = vena_http.wants_close(req)
             let head_only: bool = req.method == .Head
             let resp: vena.Response = dispatch(app, config, move req)
@@ -299,5 +310,199 @@ priv fn close_stream(move stream: tls.io.Stream) needs { std.sys.Net, tls.Tls } 
         .Done => (),
         .Failed { .. } => (),
         .Pending { closing } => closing.close(),
+    }
+}
+
+// --- WebSocket over TLS (wss://) ---
+//
+// Same session semantics as vena_http.handle_ws: channel commands
+// (join/leave/track/publish) handled by the core, other text
+// frames go to the app.ws handler, mailbox broadcasts/LiveView
+// patches are pushed to idle sockets, ping gets pong, close is
+// answered and ends the session. ?topic=<t>&who=<name> joins (and
+// tracks presence) at connect; /__vena/live?path=/page is a
+// LiveView session.
+
+priv fn write_bytes(move stream: tls.io.Stream, data: Vec<u8>) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let budget: u64 = 30000
+    loop (cur: tls.io.Stream = stream, left: u64 = budget) {
+        let (next, flow) = cur.write_pair(data, [])
+        match flow {
+            .Moved { .. } => return flush_stream(move next),
+            .Blocked => {
+                if left == 0 {
+                    next.close()
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1)
+            }
+            .Ended => {
+                close_stream(move next)
+                return .None
+            }
+            .Failed { .. } => {
+                next.close()
+                return .None
+            }
+        }
+    }
+}
+
+priv fn handle_ws_tls(app: vena.App, config: TlsConfig, move stream: tls.io.Stream, req: vena.Request, leftover: str) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    let key: str = vena_http.req_header(req, "sec-websocket-key") ?? ""
+    if key.is_empty() {
+        let resp = vena.Response.error(400, "missing sec-websocket-key")
+        match move write_response(move stream, resp, false, false) {
+            .Some(next) => close_stream(move next),
+            .None => (),
+        }
+        return
+    }
+    let upgraded = write_bytes(move stream, std.bytes.of_str(vena_http.ws_upgrade_head(key)))
+    let stream = match move upgraded {
+        .Some(s) => s,
+        .None => return,
+    }
+    std.sys.Stdio.eprintln("101 websocket ${req.path} (tls)")
+    let live_path: str = if req.path == "/__vena/live" { vena_http.query_value(req, "path") } else { "" }
+    let sub_id: u64 = app.ws_subscribe()
+    let channels = app.channels_handle()
+    let last_html: str = ""
+    if !live_path.is_empty() {
+        let live_req = vena.Request.new(.Get, live_path)
+        last_html = app.live_render(move live_req) ?? ""
+        let _joined = app.ws_command(sub_id, "join:live:${live_path}")
+    }
+    let topic: str = vena_http.query_value(req, "topic")
+    if !topic.is_empty() {
+        let who: str = vena_http.query_value(req, "who")
+        if who.is_empty() {
+            let _joined = app.ws_command(sub_id, "join:${topic}")
+        } else {
+            let _tracked = app.ws_command(sub_id, "track:${topic}|${who}")
+        }
+    }
+    let buffer: Vec<u8> = std.bytes.of_str(leftover)
+    let finished = ws_tls_loop(app, move stream, req, sub_id, live_path, last_html, buffer)
+    match move channels {
+        .Some(store) => {
+            if sub_id != 0 {
+                vena.channels_unsubscribe(store, sub_id)
+            }
+            std.sync.Shared.release_mutex(move store)
+        }
+        .None => (),
+    }
+    match move finished {
+        .Some(next) => close_stream(move next),
+        .None => (),
+    }
+    let _ = config
+}
+
+// Returns the stream on clean close (caller shuts it down), .None
+// when the stream already failed/was closed inside a write.
+priv fn ws_tls_loop(app: vena.App, move stream: tls.io.Stream, req: vena.Request, sub_id: u64, live_path: str, last_html: str, move buffer: Vec<u8>) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    loop (cur: tls.io.Stream = move stream, buffer: Vec<u8> = move buffer, last_html: str = last_html.clone()) {
+        let replies: Vec<Vec<u8>> = []
+        // Broadcasts / presence / live triggers waiting in the mailbox.
+        if sub_id != 0 {
+            for envelope in app.ws_drain(sub_id) {
+                if !live_path.is_empty() && (try { envelope.find("\"topic\":\"live:${live_path}\"")? } catch { _ => envelope.len() }) < envelope.len() {
+                    let live_req = vena.Request.new(.Get, live_path)
+                    let html: str = app.live_render(move live_req) ?? last_html.clone()
+                    let patch = vena.live_patch(last_html, html)
+                    last_html = html.clone()
+                    if patch is .Some(frame) {
+                        replies.push(vena.ws_encode_text(frame))
+                    }
+                } else {
+                    replies.push(vena.ws_encode_text(envelope))
+                }
+            }
+        }
+        let plain = std.bytes.Bytes.with_capacity(16384)
+        let (next, flow) = cur.read(mut plain)
+        cur = move next
+        let open: bool = true
+        match flow {
+            .Moved { .. } => {
+                for byte in plain.into_vec() {
+                    buffer.push(byte)
+                }
+                let framing: bool = true
+                while framing && open {
+                    let decoded = vena.ws_decode_frame(buffer)
+                    if decoded is .None {
+                        framing = false
+                    } else {
+                        let frame = decoded ?? (8, [], 0)
+                        let rest: Vec<u8> = []
+                        let i: u64 = frame.2
+                        while i < buffer.len() {
+                            rest.push(buffer[i])
+                            i += 1
+                        }
+                        buffer = rest
+                        match frame.0 {
+                            1 => {
+                                let message: str = std.bytes.to_str(frame.1) ?? ""
+                                if !live_path.is_empty() && message.starts_with("event:") {
+                                    let live_req = vena.Request.new(.Get, live_path)
+                                    let _handled: bool = app.live_event(move live_req.clone(), message[6..message.len()].clone())
+                                    let html: str = app.live_render(move live_req) ?? last_html.clone()
+                                    let patch = vena.live_patch(last_html, html)
+                                    last_html = html.clone()
+                                    if patch is .Some(frame_text) {
+                                        replies.push(vena.ws_encode_text(frame_text))
+                                    }
+                                } else {
+                                    let command = app.ws_command(sub_id, message)
+                                    if command is .Some(reply) {
+                                        if !reply.is_empty() {
+                                            replies.push(vena.ws_encode_text(reply))
+                                        }
+                                    } else {
+                                        let reply: str = app.ws_reply(move req.clone(), message) ?? ""
+                                        if !reply.is_empty() {
+                                            replies.push(vena.ws_encode_text(reply))
+                                        }
+                                    }
+                                }
+                            }
+                            8 => {
+                                replies.push(vena.ws_encode_frame(8, []))
+                                open = false
+                            }
+                            9 => {
+                                replies.push(vena.ws_encode_frame(10, frame.1))
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+            }
+            .Blocked => {
+                if replies.is_empty() {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            }
+            .Ended => open = false,
+            .Failed { .. } => {
+                cur.close()
+                return .None
+            }
+        }
+        for reply in replies {
+            match move write_bytes(move cur, reply) {
+                .Some(next) => cur = move next,
+                .None => return .None,
+            }
+        }
+        if !open {
+            return .Some(move cur)
+        }
+        continue(move cur, buffer.clone(), last_html.clone())
     }
 }

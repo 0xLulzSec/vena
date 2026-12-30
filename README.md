@@ -18,7 +18,7 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **81/81 green**
+> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **97/97 green**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
 > example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
@@ -864,7 +864,11 @@ priv fn events(ctx: vena.Context) -> vena.Response {
 // data: {"type":"notes","count":2}
 ```
 
-`vena.sse_event(name, data)` formats named events. Today SSE responses
+`vena.sse_event(name, data)` formats named events. Long-lived SSE
+push is wired in vena-http (`app.sse(pattern, topic_template)`,
+`/__vena/sse?topic=`, heartbeat, channels publish flows to open
+streams without pinning workers) and over HTTP/2 streaming.
+Batch SSE responses
 are batch-formatted; long-lived streaming push shares the same wire
 format and is a roadmap item.
 

@@ -87,10 +87,72 @@ test "reader pool routes reads and writes" {
             let deleted = pool_call(sink, "delete", 2, [])
             assert deleted.ok
             assert pool_call(sink, "count", 0, []).count == 1
+            assert pool_call(sink, "ping", 0, []).ok
             std.sync.Sink.release(move sink)
             std.sync.Channel.close(requests)
             pool.join_ok()
         }
         std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
+    }
+}
+
+test "sqlite ping detects dead handle and reconnect reopens file" {
+    provide { Sqlite } {
+    let path: str = "/tmp/vena-health-test.db"
+    let db = open(path)
+    assert exec_sql(db, "drop table if exists notes")
+    assert exec_sql(db, "create table notes (id integer primary key, title text, done boolean)")
+    assert insert(db, "notes", [("title", .Text("survivor")), ("done", .Bool(false))]) == 1
+    assert ping(db)
+    assert ensure_healthy(db)
+    assert reconnect_count(db) == 0
+    // Simulate a dead connection: handle closed under the pool.
+    close(db)
+    assert !ping(db)
+    assert count(db, "notes") == 0
+    // Health check reopens the same file; data survives.
+    assert ensure_healthy(db)
+    assert ping(db)
+    assert reconnect_count(db) == 1
+    assert count(db, "notes") == 1
+    assert (find(db, "notes", 1) ?? vena.Row { fields: [] }).text("title") == "survivor"
+    // Forced reconnect also keeps the data.
+    assert reconnect(db)
+    assert reconnect_count(db) == 2
+    assert count(db, "notes") == 1
+    close(db)
+    std.sync.Shared.release_mutex(move db)
+    }
+}
+
+test "sqlite pool actor reconnects dead connection automatically" {
+    provide { Sqlite, std.tasks.PoolTasks } {
+        let path: str = "/tmp/vena-actor-health-test.db"
+        let db = open(path)
+        assert exec_sql(db, "drop table if exists notes")
+        assert exec_sql(db, "create table notes (id integer primary key, title text, done boolean)")
+        let requests = std.sync.Channel.new<vena.DbRequest>(128)
+        let sink = requests.sink()
+        scope {
+            let actor = fork { let shared_db = db.share(); run_actor(requests, shared_db); std.sync.Shared.release_mutex(move shared_db) }
+            let inserted = pool_call(sink, "insert", 0, [("title", .Text("before death")), ("done", .Bool(false))])
+            assert inserted.id == 1
+            // Kill the actor's connection from outside.
+            close(db)
+            assert !ping(db)
+            // Next request must transparently reconnect, not serve empty.
+            let found = pool_call(sink, "find", 1, [])
+            assert found.rows.len() == 1
+            assert found.rows[0].text("title") == "before death"
+            assert reconnect_count(db) >= 1
+            let pong = pool_call(sink, "ping", 0, [])
+            assert pong.ok
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.close(requests)
+            actor.join_ok()
+        }
+        std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
+        close(db)
+        std.sync.Shared.release_mutex(move db)
     }
 }

@@ -63,17 +63,26 @@ priv fn read_name(ptr: u64) -> str needs { Sqlite } {
     out
 }
 
-pub fn open(path: str) -> std.sync.Shared<std.sync.Mutex<vena.SqliteConn>> needs { Sqlite } {
+priv fn open_raw(path: str, readonly: bool) -> u64 needs { Sqlite } {
     let raw: u64 = 0
     let path_bytes: Vec<u8> = cbytes(path)
     let rc: i32 = Sqlite.open(path_bytes, mut raw)
     if rc != 0 || raw == 0 {
-        return std.sync.Shared.new_mutex(vena.SqliteConn { raw: 0 })
+        if raw != 0 { let _ = Sqlite.close(raw) }
+        return 0
     }
     let errmsg: u64 = 0
     let pragmas: Vec<u8> = cbytes("pragma journal_mode=WAL; pragma foreign_keys=on; pragma busy_timeout=5000;")
     let _ = Sqlite.exec(raw, pragmas, 0, 0, mut errmsg)
-    std.sync.Shared.new_mutex(vena.SqliteConn { raw })
+    if readonly {
+        let ro: Vec<u8> = cbytes("pragma query_only=on")
+        let _ = Sqlite.exec(raw, ro, 0, 0, mut errmsg)
+    }
+    raw
+}
+
+pub fn open(path: str) -> std.sync.Shared<std.sync.Mutex<vena.SqliteConn>> needs { Sqlite } {
+    std.sync.Shared.new_mutex(vena.SqliteConn { raw: open_raw(path, false), path: path.clone() })
 }
 
 pub fn exec_sql(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, sql: str) -> bool needs { Sqlite } {
@@ -197,6 +206,56 @@ pub fn close(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) needs { Sqlit
     })
 }
 
+// ---- health check / reconnect ----
+//
+// ping runs a real "select 1" round trip on the handle (a closed or
+// failed handle answers false). reconnect force-reopens the stored
+// path (readers get query_only back); ensure_healthy pings first and
+// only reopens a dead handle. The pool actors call ensure_healthy
+// before every request, so a connection that died between requests
+// (closed handle, failed open) is replaced transparently instead of
+// serving empty results forever. ":memory:" reconnects to a fresh
+// empty database — pooled use is file-backed. close() only releases
+// the handle; ensure_healthy/reconnect reopen from the stored path.
+
+priv fn ping_raw(raw: u64) -> bool needs { Sqlite } {
+    if raw == 0 { return false }
+    let stmt: u64 = 0
+    let tail: u64 = 0
+    let sql_bytes: Vec<u8> = cbytes("select 1")
+    if Sqlite.prepare(raw, sql_bytes, -1, mut stmt, mut tail) != 0 {
+        return false
+    }
+    let ok: bool = Sqlite.step(stmt) == 100
+    let _ = Sqlite.finalize(stmt)
+    ok
+}
+
+pub fn ping(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) -> bool needs { Sqlite } {
+    std.sync.Shared.with_mutex(db, { mut conn => ping_raw(conn.raw) })
+}
+
+pub fn reconnect(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) -> bool needs { Sqlite } {
+    std.sync.Shared.with_mutex(db, { mut conn =>
+        if conn.path.is_empty() { return false }
+        let fresh: u64 = open_raw(conn.path, conn.readonly)
+        if fresh == 0 { return false }
+        if conn.raw != 0 { let _ = Sqlite.close(conn.raw) }
+        conn.raw = fresh
+        conn.reconnects += 1
+        ping_raw(conn.raw)
+    })
+}
+
+pub fn ensure_healthy(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) -> bool needs { Sqlite } {
+    if ping(db) { return true }
+    reconnect(db)
+}
+
+pub fn reconnect_count(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) -> u64 {
+    std.sync.Shared.with_mutex(db, { mut conn => conn.reconnects })
+}
+
 
 // DB actor worker: owns the connection, executes handler requests
 // arriving over the channel. Run it in a fork from main, with the
@@ -209,7 +268,11 @@ pub fn run_actor(requests: std.sync.Channel<vena.DbRequest>, db: std.sync.Shared
             .None => running = false,
             .Some(request) => {
                 let vena.DbRequest { op, table, id, fields, column, value, reply } = move request
+                // Pool validation: a dead handle is reopened before it
+                // can serve (or silently fail) this request.
+                let healthy: bool = ensure_healthy(db)
                 let reply_value: vena.DbReply = match op {
+                    "ping" => vena.DbReply { id: 0, rows: [], ok: healthy, count: reconnect_count(db) },
                     "insert" => vena.DbReply { id: insert(db, table, fields), rows: [], ok: true, count: 0 },
                     "find" => vena.DbReply { id, rows: match find(db, table, id) { .Some(row) => [row], .None => [] }, ok: true, count: 0 },
                     "all" => vena.DbReply { id: 0, rows: all(db, table), ok: true, count: 0 },
@@ -252,9 +315,7 @@ pub fn is_read_op(op: str) -> bool {
 }
 
 pub fn open_readonly(path: str) -> std.sync.Shared<std.sync.Mutex<vena.SqliteConn>> needs { Sqlite } {
-    let db = open(path)
-    let _ = exec_sql(db, "pragma query_only=on")
-    db
+    std.sync.Shared.new_mutex(vena.SqliteConn { raw: open_raw(path, true), path: path.clone(), readonly: true })
 }
 
 priv fn forward(sink: std.sync.Sink<vena.DbRequest>, move request: vena.DbRequest) {

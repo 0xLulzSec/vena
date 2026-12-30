@@ -1,27 +1,49 @@
 namespace vena_http2.demo
 
+// HTTP/2 (h2c) demo with streaming SSE:
+//   blood run vena_http2.demo.main   (PORT, WORKERS, SSE_HEARTBEAT_MS)
+//   curl --http2-prior-knowledge http://127.0.0.1:18096/api/health
+//   curl --http2-prior-knowledge -N http://127.0.0.1:18096/events/notes
+//   curl --http2-prior-knowledge -X POST "http://127.0.0.1:18096/api/publish?topic=notes&msg=hi"
+
 pub fn health(ctx: vena.Context) -> vena.Response {
     vena.Response.raw_json(200, "{\"ok\":true,\"framework\":\"vena\",\"http\":2}")
+}
+
+pub fn publish(ctx: vena.Context) -> vena.Response {
+    let topic: str = ctx.query("topic") ?? "notes"
+    let msg: str = ctx.query("msg") ?? "hello"
+    let sent: u64 = ctx.publish(topic, msg)
+    vena.Response.raw_json(200, "{\"sent\":${sent}}")
+}
+
+pub fn events(ctx: vena.Context) -> vena.Response {
+    vena.Response.sse(["{\"type\":\"hello\",\"from\":\"handler\"}"])
 }
 
 pub fn home(ctx: vena.Context) -> str {
     "<h1>Vena over HTTP/2</h1>"
 }
 
-pub layer DemoApp(move db: std.sync.Shared<std.sync.Mutex<vena.MemoryDb>>): vena.AppFactory {
+pub layer DemoApp(move channels: std.sync.Shared<std.sync.Mutex<vena.ChannelStore>>): vena.AppFactory {
     fn build() -> vena.App {
         let a = vena.App.new()
-        a.with_db(db.share())
+        a.with_channels(channels.share())
         a.page("/", vena_http2.demo.home)
         a.get("/api/health", vena_http2.demo.health)
+        a.post("/api/publish", vena_http2.demo.publish)
+        a.get("/api/events", vena_http2.demo.events)
+        a.sse("/events/{topic}", "{topic}")
         move a
     }
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.Disabled, DemoApp(move vena.db_open()) } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.Disabled, DemoApp(move vena.channels_open()) } {
         let port_text: str = std.sys.Env.var("PORT") ?? "18096"
         let port: u16 = (std.num.parse_u64(port_text) ?? 18096).to_u16()
-        vena_http2.serve_h2c(vena_http2.H2Config2 { port, workers: 4 })?
+        let workers: u64 = std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "4") ?? 4
+        let sse_heartbeat_ms: u64 = std.num.parse_u64(std.sys.Env.var("SSE_HEARTBEAT_MS") ?? "15000") ?? 15000
+        vena_http2.serve_h2c(vena_http2.H2Config2 { port, workers, sse_heartbeat_ms })?
     }
 }

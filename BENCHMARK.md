@@ -111,3 +111,25 @@ Build the example (`blood build example -o vena-example`), run it
 with `PORT`/`DB_PATH`, and drive the four endpoints above with any
 keep-alive load tool at 32 connections. Baseline apps were minimal
 FastAPI/Express equivalents of the same routes over SQLite (WAL).
+
+## Re-measure after tail-latency fix (2026-12-30/31, Vena only)
+
+Same setup (example app, 32 keep-alive connections, 3 s warmup +
+3 x 10 s, median), load generator on the same VM, machine load
+average ~5 at start. FastAPI/Express were not re-measured in this
+pass (an earlier same-day attempt was contaminated by parallel
+builds; its numbers are not quoted). Zero errors.
+
+| Endpoint | Vena req/s | p50 / p99 (ms) |
+| --- | ---: | --- |
+| GET /api/health | 12,976 | 0.94 / 55.5 |
+| GET / | 15,782 | 0.84 / 49.0 |
+| GET /api/notes | 8,535 | 1.30 / 62.1 |
+| POST /api/notes | 12,088 | 1.29 / 44.7 |
+
+RSS after the run: 37.6 MB (notes table grew during POST runs).
+p99 fell from 290-474 ms (pre-fix table above) to 45-62 ms.
+Absolute throughput is not directly comparable with the first
+table: machine load and access-log state differed. The p99
+improvement direction is the claim; re-measure all three
+frameworks on an idle machine before quoting a new comparison.

@@ -74,6 +74,120 @@ test "cluster peer sync over loopback tcp" {
     }
 }
 
+test "cluster auth rejects forged tampered and unsigned frames" {
+    let a = channels_open()
+    let b = channels_open()
+    assert !cluster_enable_secure(b, "node-b", "", 30)
+    assert cluster_enable_secure(a, "node-a", "s3cret", 30)
+    assert cluster_enable_secure(b, "node-b", "s3cret", 30)
+    let sub_b: u64 = channels_subscribe(b)
+    let _joined: bool = channels_join(b, sub_b, "room:1")
+    let sub_a: u64 = channels_subscribe(a)
+    channels_track(a, sub_a, "room:1", "alice")
+    let _sent: u64 = channels_publish(a, "room:1", "hello cluster")
+    let frames: Vec<str> = cluster_drain_outbox(a)
+    assert frames.len() == 2
+    // Attacker reuses node-a's id with the wrong secret: rejected, and
+    // its id must not poison dedup for the genuine frame below.
+    let evil = channels_open()
+    assert cluster_enable_secure(evil, "node-a", "wrong-secret", 30)
+    let sub_e: u64 = channels_subscribe(evil)
+    channels_track(evil, sub_e, "room:1", "mallory")
+    let forged: Vec<str> = cluster_drain_outbox(evil)
+    assert !cluster_receive_at(b, forged[0], 1000)
+    // Unsigned legacy frame: rejected while a secret is configured.
+    let unsigned: str = "{\"kind\":\"presence\",\"id\":\"node-a:99\",\"node\":\"node-a\",\"topic\":\"room:1\",\"data\":\"\",\"users\":[\"mallory\"]}"
+    assert !cluster_receive_at(b, unsigned, 1000)
+    // Tampering with a signed frame breaks its auth tag.
+    let tampered: str = frames[1].replace("hello cluster", "evil cluster!")
+    assert !cluster_receive_at(b, tampered, 1000)
+    assert channels_presence(b, "room:1").is_empty()
+    // Genuine signed frames still land (ids unpoisoned).
+    for frame in frames {
+        assert cluster_receive_at(b, frame, 1000)
+    }
+    let users: Vec<str> = channels_presence(b, "room:1")
+    assert users.len() == 1 && users[0] == "alice"
+    // No secret configured: legacy unsigned frames still accepted.
+    let open_node = channels_open()
+    cluster_enable(open_node, "node-open")
+    assert cluster_receive(open_node, unsigned)
+    std.sync.Shared.release_mutex(move a)
+    std.sync.Shared.release_mutex(move b)
+    std.sync.Shared.release_mutex(move evil)
+    std.sync.Shared.release_mutex(move open_node)
+}
+
+test "cluster heartbeat refreshes presence until ttl expiry" {
+    let a = channels_open()
+    let b = channels_open()
+    assert cluster_enable_secure(a, "node-a", "s3cret", 30)
+    assert cluster_enable_secure(b, "node-b", "s3cret", 30)
+    let sub_b: u64 = channels_subscribe(b)
+    let _joined: bool = channels_join(b, sub_b, "room:1")
+    let sub_a: u64 = channels_subscribe(a)
+    channels_track(a, sub_a, "room:1", "alice")
+    for frame in cluster_drain_outbox(a) {
+        assert cluster_receive_at(b, frame, 1000)
+    }
+    assert channels_presence_at(b, "room:1", 1029).len() == 1
+    // Heartbeat at 1020 pushes expiry from 1030 to 1050.
+    let beat: str = cluster_heartbeat_frame(a)
+    assert !beat.is_empty()
+    assert cluster_receive_at(b, beat, 1020)
+    assert cluster_peer_last_seen(b, "node-a") == .Some(1020)
+    assert channels_presence_at(b, "room:1", 1049).len() == 1
+    // Heartbeats stop: at last_seen + ttl the remote user is gone and
+    // subscribers are told.
+    let _drained: Vec<str> = channels_drain(b, sub_b)
+    assert channels_presence_at(b, "room:1", 1050).is_empty()
+    let inbox: Vec<str> = channels_drain(b, sub_b)
+    assert inbox.len() == 1
+    assert (try { inbox[0].find("\"users\":[]")? } catch { _ => 9999 }) < inbox[0].len()
+    std.sync.Shared.release_mutex(move a)
+    std.sync.Shared.release_mutex(move b)
+}
+
+test "cluster secure heartbeat loop over loopback tcp" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let a = channels_open()
+        let b = channels_open()
+        assert cluster_enable_secure(a, "node-a", "s3cret", 30)
+        assert cluster_enable_secure(b, "node-b", "s3cret", 30)
+        let sub_a: u64 = channels_subscribe(a)
+        let _ja: bool = channels_join(a, sub_a, "room:1")
+        channels_track(a, sub_a, "room:1", "alice")
+        let sub_b: u64 = channels_subscribe(b)
+        let _jb: bool = channels_join(b, sub_b, "room:1")
+        channels_track(b, sub_b, "room:1", "bob")
+        scope {
+        let server = fork { let peer_b = b.share(); let served = cluster_serve_loop(peer_b, 19178, 3); std.sync.Shared.release_mutex(move peer_b); served }
+        std.time.sleep(std.time.Duration { ns: 50000000 })
+        // Two heartbeat rounds against the live peer.
+        assert cluster_heartbeat_loop(a, "127.0.0.1", 19178, 10, 2) == 2
+        // Wrong-secret peer syncs but every frame it sends is dropped
+        // by B, and B's signed reply is dropped by it in turn.
+        let evil = channels_open()
+        assert cluster_enable_secure(evil, "node-evil", "wrong-secret", 30)
+        let sub_e: u64 = channels_subscribe(evil)
+        channels_track(evil, sub_e, "room:1", "mallory")
+        let evil_applied = cluster_peer_sync(evil, "127.0.0.1", 19178)
+        assert evil_applied == .Some(0)
+        std.sync.Shared.release_mutex(move evil)
+        assert server.join_ok() == 3
+        let users_b: Vec<str> = channels_presence(b, "room:1")
+        assert users_b.len() == 2
+        let users_a: Vec<str> = channels_presence(a, "room:1")
+        assert users_a.len() == 2
+        assert cluster_peer_last_seen(a, "node-b") is .Some(_)
+        assert cluster_peer_last_seen(b, "node-a") is .Some(_)
+        assert cluster_peer_last_seen(b, "node-evil") is .None
+        }
+        std.sync.Shared.release_mutex(move a)
+        std.sync.Shared.release_mutex(move b)
+    }
+}
+
 priv fn persist_scenario() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
         let path: str = "/tmp/vena-queue-persist-test.log"
         let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }

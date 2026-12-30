@@ -1,7 +1,12 @@
 namespace vena_http2
 
 // HTTP/2 server adapter for Vena, on Blood's official pkg/http
-// H2Socket (buffered whole-message mode). Two entry points:
+// H2Socket in streaming mode (H2Config.streaming()): requests
+// assemble from Headers/Data events, ordinary responses go out
+// whole, and SSE streams stay open via send_headers/send_data
+// with end_stream=false, ticked between poll_stream calls so
+// publish envelopes + heartbeats flow without blocking other
+// streams on the connection. Two entry points:
 //   serve_h2c     cleartext prior-knowledge h2c
 //   serve_h2_tls  TLS 1.3 ALPN ["h2", "http/1.1"] via http.accept_tls;
 //                 h2 streams served here, http/1.1 peers closed
@@ -15,6 +20,8 @@ pub struct H2Config2 {
     static_dir: str = "",
     static_prefix: str = "/public/",
     deadline_ms: u64 = 30000,
+    // SSE heartbeat comment interval; 0 = 15 s.
+    sse_heartbeat_ms: u64 = 15000,
     cert_pem: str = "",
     key_pem: str = "",
     cert_path: str = "",
@@ -82,6 +89,34 @@ pub fn to_message(resp: vena.Response, head_only: bool) -> http.H2Message {
         body: if head_only || no_body { [] } else { body },
         trailers: [],
     }
+}
+
+
+// Streaming-mode pkg/http config: Headers/Data events in,
+// send_headers/send_data (end_stream=false) out. This is what
+// makes long-lived SSE responses possible over HTTP/2.
+pub fn h2_config() -> http.H2Config {
+    http.H2Config.streaming()
+}
+
+// Response headers for an open SSE stream: no content-length
+// (the stream ends with END_STREAM when the client goes away).
+pub fn sse_headers(headers: Vec<(str, str)>) -> Vec<http.H2Field> {
+    let out: Vec<http.H2Field> = [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "text/event-stream"),
+        http.H2Field.new("cache-control", "no-cache"),
+        http.H2Field.new("x-accel-buffering", "no"),
+    ]
+    for pair in headers {
+        let lower: str = pair.0.lower()
+        if lower == "connection" || lower == "keep-alive" || lower == "transfer-encoding"
+            || lower == "content-length" || lower == "content-type" || lower == "cache-control" {
+            continue
+        }
+        out.push(http.H2Field.new(lower, pair.1.clone()))
+    }
+    out
 }
 
 pub fn serve_h2c(config: H2Config2)
@@ -211,7 +246,7 @@ priv fn handle_conn(app: vena.App, move server_opt: Option<tls.Server>, config: 
             }
         }
         let negotiated = try {
-            http.accept_tls(move conn, server, http.H2Config {}, deadline(config))?
+            http.accept_tls(move conn, server, h2_config(), deadline(config))?
         } catch {
             _ => return .Some(move server)
         }
@@ -225,7 +260,7 @@ priv fn handle_conn(app: vena.App, move server_opt: Option<tls.Server>, config: 
         return .Some(move server)
     }
     let socket = try {
-        http.H2Socket.accept(move conn, http.H2Config {})?
+        http.H2Socket.accept(move conn, h2_config())?
     } catch {
         _ => return move server_opt
     }
@@ -233,39 +268,327 @@ priv fn handle_conn(app: vena.App, move server_opt: Option<tls.Server>, config: 
     move server_opt
 }
 
+priv struct PendingReq {
+    stream: u32,
+    headers: Vec<http.H2Field>,
+    body: Vec<u8>,
+}
+
+priv struct SseStream {
+    stream: u32,
+    channels: Option<std.sync.Shared<std.sync.Mutex<vena.ChannelStore>>>,
+    sub_id: u64,
+    topic: str,
+    last_beat_ms: u64,
+}
+
+priv fn release_sse_stream(move sse: SseStream) {
+    let SseStream { channels, sub_id, .. } = move sse
+    match move channels {
+        .Some(store) => {
+            if sub_id != 0 {
+                vena.channels_unsubscribe(store, sub_id)
+            }
+            std.sync.Shared.release_mutex(move store)
+        }
+        .None => (),
+    }
+}
+
+priv fn h2_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+// Streaming-mode socket loop: requests assemble from Headers/Data
+// events, ordinary responses go out whole, SSE streams stay open
+// and are ticked (publish envelopes + heartbeat) between polls so
+// other streams on the same connection keep flowing.
 priv fn serve_socket(app: vena.App, config: H2Config2, move socket: http.H2Socket)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
     let served: u64 = 0
-    while served < 1000 {
-        let event = try {
-            socket.next(deadline(config))?
+    let pending: Vec<PendingReq> = []
+    let sse_streams: Vec<SseStream> = []
+    let alive: bool = true
+    while alive && served < 1000 {
+        if !sse_streams.is_empty() {
+            if !tick_sse(mut socket, mut sse_streams, config) {
+                alive = false
+                break
+            }
+        }
+        let poll_deadline: u64 = if sse_streams.is_empty() {
+            deadline(config)
+        } else {
+            std.sys.Clock.now() + 10000000
+        }
+        let poll = try {
+            socket.poll_stream(poll_deadline)?
         } catch {
             _ => break
         }
-        let ev = event ?? break
-        match move ev {
-            .Message { stream, message } => {
-                let resp = dispatch(app, config, move message)
-                let head_only: bool = resp.1
-                let _ = try { socket.respond(stream, to_message(resp.0, head_only))? } catch { _ => () }
-                let flushed: bool = try {
-                    socket.flush(deadline(config))?
-                    true
-                } catch { _ => false }
-                if !flushed { break }
-                served += 1
-            },
-            .Informational { .. } => (),
-            .Reset { .. } => (),
-            .GoAway { .. } => break,
+        match move poll {
+            .Timeout => {
+                if sse_streams.is_empty() {
+                    // Idle connection past its deadline: close.
+                    break
+                }
+            }
+            .Progress => (),
+            .Eof => break,
+            .Event(ev) => {
+                match move ev {
+                    .Headers { stream, headers, end_stream } => {
+                        if end_stream {
+                            served += 1
+                            if !complete_request(app, config, mut socket, mut sse_streams, stream, headers, []) {
+                                alive = false
+                            }
+                        } else {
+                            pending.push(PendingReq { stream, headers, body: [] })
+                        }
+                    }
+                    .Data { stream, bytes, end_stream } => {
+                        let _released = try { socket.release_stream_capacity(stream, bytes.len())? } catch { _ => () }
+                        let idx: u64 = pending.len()
+                        let i: u64 = 0
+                        while i < pending.len() {
+                            if pending[i].stream == stream { idx = i }
+                            i += 1
+                        }
+                        if idx < pending.len() {
+                            for byte in bytes {
+                                pending[idx].body.push(byte)
+                            }
+                            if pending[idx].body.len() > 1048576 {
+                                socket.reset(stream, .Cancel)
+                                remove_pending(mut pending, stream)
+                            } else if end_stream {
+                                let done = take_pending(mut pending, stream)
+                                if done is .Some(req) {
+                                    served += 1
+                                    if !complete_request(app, config, mut socket, mut sse_streams, stream, req.headers.clone(), req.body.clone()) {
+                                        alive = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Trailers { stream, .. } => {
+                        let done = take_pending(mut pending, stream)
+                        if done is .Some(req) {
+                            served += 1
+                            if !complete_request(app, config, mut socket, mut sse_streams, stream, req.headers.clone(), req.body.clone()) {
+                                alive = false
+                            }
+                        }
+                    }
+                    .Informational { .. } => (),
+                    .Reset { stream, .. } => {
+                        remove_pending(mut pending, stream)
+                        remove_sse_stream(mut sse_streams, stream)
+                    }
+                    .GoAway { .. } => alive = false,
+                }
+            }
         }
+    }
+    for sse in move sse_streams {
+        release_sse_stream(move sse)
     }
     socket.close()
 }
 
-priv fn dispatch(app: vena.App, config: H2Config2, move message: http.H2Message) -> (vena.Response, bool)
+priv fn remove_pending(mut pending: Vec<PendingReq>, stream: u32) {
+    let kept: Vec<PendingReq> = []
+    for req in pending {
+        if req.stream != stream {
+            kept.push(req.clone())
+        }
+    }
+    pending = kept
+}
+
+priv fn take_pending(mut pending: Vec<PendingReq>, stream: u32) -> Option<PendingReq> {
+    let found: Option<PendingReq> = .None
+    let kept: Vec<PendingReq> = []
+    for req in pending {
+        if req.stream == stream {
+            found = .Some(req.clone())
+        } else {
+            kept.push(req.clone())
+        }
+    }
+    pending = kept
+    found
+}
+
+priv fn remove_sse_stream(mut streams: Vec<SseStream>, stream: u32) {
+    let kept: Vec<SseStream> = []
+    for sse in move std.mem.take(mut streams) {
+        if sse.stream == stream {
+            release_sse_stream(move sse)
+        } else {
+            kept.push(move sse)
+        }
+    }
+    for sse in move kept {
+        streams.push(move sse)
+    }
+}
+
+// One fully-assembled request. Returns false when the connection
+// is dead and the socket loop should stop.
+priv fn complete_request(app: vena.App, config: H2Config2, mut socket: http.H2Socket, mut sse_streams: Vec<SseStream>, stream: u32, headers: Vec<http.H2Field>, body: Vec<u8>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    let message = http.H2Message { headers: headers.clone(), body: body.clone(), trailers: [] }
+    let req = to_request(message)
+    if req is .None {
+        let resp = vena.Response.error(400, "bad http/2 request")
+        return respond_whole(mut socket, config, stream, resp, false)
+    }
+    let req = req ?? vena.Request.new(.Get, "/")
+    if req.method == .Get && req.path == "/__vena/sse" && vena_http.query_value(req, "topic").is_empty() {
+        let resp = vena.Response.error(400, "missing ?topic= for /__vena/sse")
+        return respond_whole(mut socket, config, stream, resp, false)
+    }
+    let sse_topic: Option<str> = if req.method == .Get {
+        vena_http.sse_request_topic(app, req)
+    } else {
+        .None
+    }
+    if sse_topic is .Some(topic) {
+        if !app.has_channels() {
+            let resp = vena.Response.error(503, "sse needs channels: wire app.with_channels(...) in the AppFactory")
+            return respond_whole(mut socket, config, stream, resp, false)
+        }
+        // Subscribe before dispatch so no publish is missed.
+        let sub_id: u64 = app.ws_subscribe()
+        let _joined: bool = app.subscribe_topic(sub_id, topic)
+        let channels = app.channels_handle()
+        let initial: str = vena.sse_hello(topic)
+        let extra: Vec<(str, str)> = []
+        if req.path != "/__vena/sse" {
+            let dispatched = dispatch_req(app, config, move req.clone())
+            let resp: vena.Response = dispatched.0
+            if resp.status == 404 && app.sse_topic(req) is .Some(_) {
+                // Registered SSE route without a GET handler.
+            } else if resp.status != 200 {
+                release_sse_stream(SseStream { stream, channels: move channels, sub_id, topic: topic.clone(), last_beat_ms: 0 })
+                return respond_whole(mut socket, config, stream, resp, false)
+            } else {
+                extra = resp.headers.clone()
+                if resp.content_type.starts_with("text/event-stream") {
+                    initial = resp.body.clone()
+                } else if !resp.body.is_empty() {
+                    initial = vena.sse_frame(resp.body)
+                }
+            }
+        }
+        if !open_sse_stream(mut socket, config, stream, extra, initial) {
+            release_sse_stream(SseStream { stream, channels: move channels, sub_id, topic: topic.clone(), last_beat_ms: 0 })
+            return false
+        }
+        std.sys.Stdio.eprintln("200 sse topic=${topic} (h2)")
+        sse_streams.push(SseStream { stream, channels: move channels, sub_id, topic: topic.clone(), last_beat_ms: h2_now_ms() })
+        return true
+    }
+    let accept_sse: bool = req.method == .Get && vena_http.accepts_sse(req)
+    let dispatched = dispatch_req(app, config, move req)
+    let resp: vena.Response = dispatched.0
+    let head_only: bool = dispatched.1
+    if accept_sse && resp.status == 200 && resp.content_type.starts_with("text/event-stream") {
+        if !open_sse_stream(mut socket, config, stream, resp.headers.clone(), resp.body.clone()) {
+            return false
+        }
+        sse_streams.push(SseStream { stream, channels: .None, sub_id: 0, topic: "", last_beat_ms: h2_now_ms() })
+        return true
+    }
+    respond_whole(mut socket, config, stream, resp, head_only)
+}
+
+priv fn respond_whole(mut socket: http.H2Socket, config: H2Config2, stream: u32, resp: vena.Response, head_only: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    // Streaming mode: whole responses go out as headers + one
+    // DATA frame with END_STREAM (socket.respond is buffered-mode
+    // and delivers nothing here).
+    let message = to_message(resp, head_only)
+    let _ = try { socket.send_headers(stream, message.headers.clone(), message.body.is_empty())? } catch { _ => return false }
+    if !message.body.is_empty() {
+        let _ = try { socket.send_data(stream, message.body.clone(), true)? } catch { _ => return false }
+    }
+    try {
+        socket.flush(deadline(config))?
+        true
+    } catch { _ => false }
+}
+
+priv fn open_sse_stream(mut socket: http.H2Socket, config: H2Config2, stream: u32, headers: Vec<(str, str)>, initial: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let _ = try { socket.send_headers(stream, sse_headers(headers), false)? } catch { _ => return false }
+    if !initial.is_empty() {
+        let _ = try { socket.send_data(stream, std.bytes.of_str(initial), false)? } catch { _ => return false }
+    }
+    try {
+        socket.flush(deadline(config))?
+        true
+    } catch { _ => false }
+}
+
+// Push publish envelopes + heartbeat comments to open SSE streams.
+// False = connection dead (flush failed), stop the socket loop.
+priv fn tick_sse(mut socket: http.H2Socket, mut streams: Vec<SseStream>, config: H2Config2) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    let heartbeat_ms: u64 = if config.sse_heartbeat_ms == 0 { 15000 } else { config.sse_heartbeat_ms }
+    let now: u64 = h2_now_ms()
+    let sent_any: bool = false
+    let kept: Vec<SseStream> = []
+    for sse in move std.mem.take(mut streams) {
+        let dead: bool = false
+        if sse.sub_id != 0 {
+            match sse.channels {
+                .Some(store) => {
+                    for envelope in vena.channels_drain(store, sse.sub_id) {
+                        let _ = try {
+                            socket.send_data(sse.stream, std.bytes.of_str(vena.sse_frame(envelope)), false)?
+                            sent_any = true
+                        } catch { _ => dead = true }
+                    }
+                }
+                .None => (),
+            }
+        }
+        if !dead && now >= sse.last_beat_ms + heartbeat_ms {
+            let _ = try {
+                socket.send_data(sse.stream, std.bytes.of_str(vena.sse_heartbeat()), false)?
+                sent_any = true
+                sse.last_beat_ms = now
+            } catch { _ => dead = true }
+        }
+        if !dead && socket.queued_out(sse.stream) > 1048576 {
+            // Slow consumer: reset the stream, keep the connection.
+            socket.reset(sse.stream, .Cancel)
+            dead = true
+        }
+        if dead {
+            release_sse_stream(move sse)
+        } else {
+            kept.push(move sse)
+        }
+    }
+    for sse in move kept {
+        streams.push(move sse)
+    }
+    if sent_any {
+        return try {
+            socket.flush(deadline(config))?
+            true
+        } catch { _ => false }
+    }
+    true
+}
+
+priv fn dispatch_req(app: vena.App, config: H2Config2, move req: vena.Request) -> (vena.Response, bool)
     needs { std.sys.Fs, std.sys.Clock } {
-    let req = to_request(message) ?? return (vena.Response.error(400, "bad http/2 request"), false)
     let head_only: bool = req.method == .Head
     if req.method == .Get || req.method == .Head {
         let path = vena_http.static_path(config.static_dir, config.static_prefix, req.path)

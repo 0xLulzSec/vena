@@ -6,3 +6,12 @@ test "tls config defaults" {
     assert c.workers == 8
     assert c.server_names.len() == 1
 }
+
+test "wss upgrade detection reuses http helpers" {
+    let req = vena_http.parse_request("GET /ws/echo?topic=notes HTTP/1.1\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n") ?? vena.Request.new(.Get, "/")
+    assert vena_http.is_ws_upgrade(req)
+    assert vena_http.query_value(req, "topic") == "notes"
+    assert vena_http.ws_upgrade_head("dGhlIHNhbXBsZSBub25jZQ==").contains("101 Switching Protocols")
+    let plain = vena_http.parse_request("GET /api/health HTTP/1.1\r\n\r\n") ?? vena.Request.new(.Get, "/")
+    assert !vena_http.is_ws_upgrade(plain)
+}

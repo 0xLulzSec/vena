@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.4.0 — realtime streaming, cluster auth, pool health
+
+- Long-lived SSE push in vena-http (`app.sse(pattern, topic_template)`,
+  reserved `/__vena/sse?topic=`, heartbeat, slow-consumer drop,
+  streams multiplexed on one task — workers never pinned) and
+  streaming SSE over HTTP/2 (official http package streaming mode,
+  multiplexed with normal requests on one connection).
+- WebSocket over TLS (`wss://`) in vena-tls: echo, channels
+  join/leave/track/publish, presence, LiveView patches, ping/pong.
+- Cluster: shared-secret HMAC frame auth (constant-time, rejected
+  before dedup), heartbeat loop, remote-presence TTL expiry.
+- DB pools: health-check (`ping`) + automatic reconnect for SQLite
+  and Postgres (writes never retried); Postgres IPv6 literals,
+  bracket/zone forms, AAAA hostnames.
+- Packaging: `.Scheduler` declared in vena_http (and peers) so
+  standalone apps fetched by git tag build — proven with a local
+  tag simulation for a fresh app and vena-crypto.
+- Benchmark re-measured after the tail-latency fix (see
+  BENCHMARK.md); p99 45-62 ms at 32 connections, zero errors.
+- 97/97 tests green on Blood 0.0.28.
+
 ## Unreleased
 
 - Documentation site (`docs/`): Vena serving its own docs — landing, 11 topics, server-side search + JSON API, SSG prerender.

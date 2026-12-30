@@ -35,7 +35,24 @@ provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks,
 
 `cert_pem`/`key_pem` accept PEM contents directly instead of paths.
 ALPN is `http/1.1`; keep-alive, HEAD, and static assets behave like
-`vena_http`. WebSocket upgrade over TLS is not wired yet.
+`vena_http`.
+
+## WebSocket over TLS (wss://)
+
+Upgrade requests are handled in-stream with the same semantics as
+`vena_http`: `app.ws(pattern, handler)` echo handlers, channel
+commands (`join:`/`leave:`/`track:`/`publish:`), `?topic=<t>&who=<name>`
+join+presence at connect, PubSub broadcasts and LiveView patches
+(`/__vena/live?path=/page`) pushed to idle sockets, ping→pong,
+close answered cleanly. Wire channels in the AppFactory
+(`app.with_channels(...)`) for broadcasts.
+
+Limits: a wss connection pins its worker for its lifetime
+(`tls.io.Stream` is linear and cannot be handed to another task),
+so size `workers` above your expected concurrent wss count;
+other workers keep serving HTTPS meanwhile. Long-lived SSE over
+TLS is not wired yet (batch `Response.sse` still works); use
+`vena_http`/`vena_http2` for streaming SSE.
 
 ## Certificates
 
@@ -56,4 +73,6 @@ cat leaf.pem ca.pem > cert.pem
 ```
 
 Demo: `blood run vena_tls.demo.main` (env `PORT`, `CERT_PATH`,
-`KEY_PATH`), then `curl --cacert ca.pem https://localhost:3443/api/health`.
+`KEY_PATH`, `WORKERS`), then `curl --cacert ca.pem https://localhost:3443/api/health`
+and connect a WebSocket client to `wss://localhost:3443/ws/echo?topic=notes`;
+`POST /api/publish?topic=notes&msg=hi` broadcasts to it.

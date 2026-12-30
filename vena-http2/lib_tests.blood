@@ -36,3 +36,23 @@ test "vena response maps to h2 message without connection headers" {
     assert joined.contains("x-vena")
     assert joined.contains("content-length")
 }
+
+test "h2 streaming config and sse headers" {
+    // pkg/http supports streaming: mode + send_headers/send_data.
+    let config = h2_config()
+    assert config.mode == .Streaming
+    let fields = sse_headers([("x-vena", "2"), ("content-length", "999"), ("connection", "close")])
+    let names: Vec<str> = []
+    for field in fields {
+        names.push(std.bytes.to_str(field.name.view_of()) ?? "")
+    }
+    let joined: str = ""
+    for n in names { joined.push(n); joined.push(",") }
+    assert joined.contains(":status,")
+    assert joined.contains("content-type,")
+    assert joined.contains("x-vena,")
+    assert !joined.contains("content-length")
+    assert !joined.contains("connection")
+    let cfg = H2Config2 {}
+    assert cfg.sse_heartbeat_ms == 15000
+}

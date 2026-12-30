@@ -97,3 +97,159 @@ test "resolve host passthrough" {
         assert resolve_host("localhost") == .Some("localhost")
     }
 }
+
+test "ipv6 literal bracket zone and aaaa resolution" {
+    provide { std.sys.Dns.Live } {
+        assert normalize_host("[::1]") == "::1"
+        assert normalize_host("::1") == "::1"
+        assert is_ipv6("::1") && is_ipv6("[2001:db8::1]") && !is_ipv6("127.0.0.1")
+        assert is_ipv4("127.0.0.1") && !is_ipv4("::1")
+        assert resolve_host("::1") == .Some("::1")
+        assert resolve_host("[::1]") == .Some("::1")
+        let v6 = resolve_addrs("::1", 5432)
+        assert v6.len() == 1 && v6[0].is_v6() && v6[0].port() == 5432
+        let bracketed = resolve_addrs("[::1]", 5433)
+        assert bracketed.len() == 1 && bracketed[0].is_v6() && bracketed[0].port() == 5433
+        let zoned = resolve_addrs("[fe80::1%2]", 5432)
+        assert zoned.len() == 1 && zoned[0].is_v6() && zoned[0].scope_id() == 2
+        let v4 = resolve_addrs("127.0.0.1", 5432)
+        assert v4.len() == 1 && v4[0].is_v4()
+        let both = resolve_addrs("localhost", 5432)
+        assert both.len() == 2 && both[0].is_v4() && both[1].is_v6()
+        // AAAA-only hostname from /etc/hosts in this environment; on a
+        // host without it, resolution may legitimately come back empty.
+        let aaaa = resolve_addrs("ip6-localhost", 5432)
+        if !aaaa.is_empty() {
+            assert aaaa[0].is_v6()
+        }
+    }
+}
+
+priv fn pg_pool_call(sink: std.sync.Sink<vena.DbRequest>, op: str, id: i64, fields: Vec<(str, vena.DbValue)>) -> vena.DbReply {
+    let reply_channel = std.sync.Channel.new<vena.DbReply>(1)
+    let request = vena.DbRequest { op: op.clone(), table: "notes", id, fields: fields.clone(), column: "", value: .Null, reply: reply_channel.sink() }
+    let shared = std.sync.Sink.share(sink)
+    match shared.send(move request) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => reject(move item),
+        .Err(.Closed { item }) => reject(move item),
+    }
+    std.sync.Sink.release(move shared)
+    let reply: vena.DbReply = try { reply_channel.recv()? } catch { _ => vena.DbReply { id: 0, rows: [], ok: false, count: 0 } }
+    std.sync.Channel.close_drain(move reply_channel, { move _r => () })
+    reply
+}
+
+
+priv fn pg_terminate(config: Config, pid: i64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
+    let killer = match move connect(config) {
+        .Some(opened) => move opened,
+        .None => return false,
+    }
+    let ok: bool = query(mut killer, "select pg_terminate_backend($1::int) as ok", [.Int(pid)]).ok
+    close(move killer)
+    ok
+}
+
+// Live scenario, only run when VENA_PG_TEST_HOST is set (see test
+// below): connect (IPv6 host in our runs), kill the backend from a
+// second connection, prove ping detects it and ensure_healthy / the
+// pool actor reconnect transparently, then exercise run_pool.
+priv fn pg_live_scenario(config: Config) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    let conn = match move connect(config.clone()) {
+        .Some(opened) => move opened,
+        .None => return false,
+    }
+    assert exec_sql(mut conn, "drop table if exists notes")
+    assert exec_sql(mut conn, "create table notes (id bigserial primary key, title text, done boolean)")
+    assert insert(mut conn, "notes", [("title", .Text("survivor")), ("done", .Bool(false))]) == 1
+    assert ping(mut conn)
+    assert ensure_healthy(mut conn)
+    assert reconnect_count(conn) == 0
+    let pid: i64 = conn.backend_pid
+    assert pid > 0
+    assert pg_terminate(config.clone(), pid)
+    // Dead connection is detected, then reconnected in place.
+    // Termination is asynchronous: ping until the backend is gone.
+    let detected: bool = false
+    let tries: u64 = 0
+    while tries < 100 && !detected {
+        if ping(mut conn) {
+            std.time.sleep(std.time.Duration { ns: 20000000 })
+            tries += 1
+        } else {
+            detected = true
+        }
+    }
+    assert detected
+    assert is_dead(conn)
+    assert ensure_healthy(mut conn)
+    assert reconnect_count(conn) == 1
+    assert ping(mut conn)
+    assert count(mut conn, "notes") == 1
+    // Pool actor: kill its backend, next read reconnects by itself.
+    let actor_pid: i64 = conn.backend_pid
+    let requests = std.sync.Channel.new<vena.DbRequest>(128)
+    let sink = requests.sink()
+    let handoff = std.sync.Channel.new<Conn>(1)
+    match handoff.send(move conn) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => close(move item),
+        .Err(.Closed { item }) => close(move item),
+    }
+    scope {
+        let actor = fork {
+            let received: Option<Conn> = try { .Some(handoff.recv()?) } catch { _ => .None }
+            match move received {
+                .Some(actor_conn) => run_actor(requests, move actor_conn),
+                .None => (),
+            }
+        }
+        assert pg_pool_call(sink, "count", 0, []).count == 1
+        assert pg_terminate(config.clone(), actor_pid)
+        let found = pg_pool_call(sink, "find", 1, [])
+        assert found.rows.len() == 1
+        assert found.rows[0].text("title") == "survivor"
+        let pong = pg_pool_call(sink, "ping", 0, [])
+        assert pong.ok && pong.count >= 1
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.close(requests)
+        actor.join_ok()
+    }
+    std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
+    std.sync.Channel.close_drain(move handoff, { move leftover => close(move leftover) })
+    // Full reader pool over the same host.
+    let pool_requests = std.sync.Channel.new<vena.DbRequest>(128)
+    let pool_sink = pool_requests.sink()
+    scope {
+        let pool = fork { run_pool(pool_requests, config, 2) }
+        assert pg_pool_call(pool_sink, "ping", 0, []).ok
+        assert pg_pool_call(pool_sink, "insert", 0, [("title", .Text("pooled")), ("done", .Bool(true))]).id == 2
+        assert pg_pool_call(pool_sink, "count", 0, []).count == 2
+        let found = pg_pool_call(pool_sink, "find", 2, [])
+        assert found.rows.len() == 1 && found.rows[0].text("title") == "pooled"
+        std.sync.Sink.release(move pool_sink)
+        std.sync.Channel.close(pool_requests)
+        assert pool.join_ok()
+    }
+    std.sync.Channel.close_drain(move pool_requests, { move request => reject(move request) })
+    true
+}
+
+test "postgres live health reconnect and pool (env gated)" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        let host: str = std.sys.Env.var("VENA_PG_TEST_HOST") ?? ""
+        if !host.is_empty() {
+            let port_text: str = std.sys.Env.var("VENA_PG_TEST_PORT") ?? "5432"
+            let config = Config {
+                host,
+                port: try { std.num.parse_u64(port_text)? } catch { _ => 5432 },
+                user: std.sys.Env.var("VENA_PG_TEST_USER") ?? "postgres",
+                password: std.sys.Env.var("VENA_PG_TEST_PASSWORD") ?? "",
+                database: std.sys.Env.var("VENA_PG_TEST_DB") ?? "postgres",
+                sslmode: "disable",
+            }
+            assert pg_live_scenario(config)
+        }
+    }
+}

@@ -91,3 +91,41 @@ test "serve config defaults" {
     let quiet = ServeConfig { access_log: false }
     assert quiet.access_log == false
 }
+
+test "sse topic resolution and streaming head" {
+    let app = vena.App.new()
+    app.sse("/events/{room}", "room:{room}")
+    // Registered route: topic from template, ?topic= overrides.
+    assert sse_request_topic(app, vena.Request.new(.Get, "/events/lobby")) == .Some("room:lobby")
+    assert sse_request_topic(app, vena.Request.new(.Get, "/events/lobby?topic=other")) == .Some("other")
+    // Reserved route needs ?topic=.
+    assert sse_request_topic(app, vena.Request.new(.Get, "/__vena/sse?topic=notes")) == .Some("notes")
+    assert sse_request_topic(app, vena.Request.new(.Get, "/__vena/sse")) is .None
+    // Plain path streams only for EventSource clients naming a topic.
+    let plain = vena.Request.new(.Get, "/api/events?topic=notes")
+    assert sse_request_topic(app, plain) is .None
+    let es = vena.Request.new(.Get, "/api/events?topic=notes")
+    es.headers.push(("accept", "text/event-stream"))
+    assert accepts_sse(es)
+    assert sse_request_topic(app, es) == .Some("notes")
+    app.close()
+    // Streaming head: event-stream, no content-length framing.
+    let head: str = render_sse_head([("x-vena", "1"), ("content-length", "999"), ("connection", "close")])
+    assert head.starts_with("HTTP/1.1 200 OK\r\n")
+    assert head.contains("content-type: text/event-stream\r\n")
+    assert head.contains("cache-control: no-cache\r\n")
+    assert head.contains("x-vena: 1\r\n")
+    assert !head.contains("content-length")
+    assert head.ends_with("\r\n\r\n")
+    let config = ServeConfig {}
+    assert config.sse_heartbeat_ms == 15000
+    assert config.sse_max_conns == 1024
+}
+
+test "websocket upgrade helpers" {
+    let req = parse_request("GET /ws/echo?topic=notes HTTP/1.1\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n") ?? vena.Request.new(.Get, "/")
+    assert is_ws_upgrade(req)
+    assert query_value(req, "topic") == "notes"
+    // RFC 6455 sample key -> known accept value.
+    assert ws_upgrade_head("dGhlIHNhbXBsZSBub25jZQ==").contains("sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}

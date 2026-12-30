@@ -1,32 +1,50 @@
 namespace vena_tls.demo
 
-// Minimal HTTPS demo:  blood run vena_tls.demo.main
-// Env: PORT (default 3443), CERT_PATH, KEY_PATH.
+// Minimal HTTPS + WSS demo:  blood run vena_tls.demo.main
+// Env: PORT (default 3443), CERT_PATH, KEY_PATH, WORKERS.
+//   GET  /api/health
+//   POST /api/publish?topic=notes&msg=hello
+//   WS   /ws/echo?topic=notes   (wss echo + channels broadcasts)
 
 priv fn health(ctx: vena.Context) -> vena.Response {
     vena.Response.raw_json(200, "{\"ok\":true,\"framework\":\"vena\",\"tls\":true}")
 }
 
-priv fn home(ctx: vena.Context) -> str {
-    "<h1>Vena over HTTPS</h1><p>TLS 1.3 via tls.awslc.</p>"
+priv fn publish(ctx: vena.Context) -> vena.Response {
+    let topic: str = ctx.query("topic") ?? "notes"
+    let msg: str = ctx.query("msg") ?? "hello"
+    let sent: u64 = ctx.publish(topic, msg)
+    vena.Response.raw_json(200, "{\"sent\":${sent}}")
 }
 
-pub layer DemoApp: vena.AppFactory {
+priv fn home(ctx: vena.Context) -> str {
+    "<h1>Vena over HTTPS</h1><p>TLS 1.3 via tls.awslc. WebSocket: wss:///ws/echo</p>"
+}
+
+priv fn echo_ws(ctx: vena.Context, message: str) -> str {
+    "echo:${message}"
+}
+
+pub layer DemoApp(move channels: std.sync.Shared<std.sync.Mutex<vena.ChannelStore>>): vena.AppFactory {
     fn build() -> vena.App {
         let a = vena.App.new()
+        a.with_channels(channels.share())
         a.page("/", home)
         a.add_doc(.Get, "/api/health", "Health check", health)
+        a.add_doc(.Post, "/api/publish", "Publish to a channels topic", publish)
+        a.ws("/ws/echo", echo_ws)
         move a
     }
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno, tls.Error, tls.ServerConfigError } {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, DemoApp } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, DemoApp(move vena.channels_open()) } {
         let port_text: str = std.sys.Env.var("PORT") ?? "3443"
         let port: u16 = (std.num.parse_u64(port_text) ?? 3443).to_u16()
+        let workers: u64 = std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "4") ?? 4
         vena_tls.serve_tls(vena_tls.TlsConfig {
             port,
-            workers: 4,
+            workers,
             cert_path: std.sys.Env.var("CERT_PATH") ?? "vena-tls/cert.pem",
             key_path: std.sys.Env.var("KEY_PATH") ?? "vena-tls/key.pem",
             server_names: ["localhost"],

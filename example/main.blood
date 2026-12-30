@@ -157,6 +157,7 @@ pub fn build_app() -> vena.App {
     app.add_doc(.Post, "/api/login", "Login (session cookie)", login)
     app.add_doc(.Get, "/api/me", "Current session user", me)
     app.add_doc(.Get, "/api/events", "Server-sent events", events)
+    app.sse("/events/notes", "notes")
     app.page("/admin", admin)
     app.ws("/ws/echo", echo_ws)
     app.ws("/ws/room", echo_ws)
@@ -203,7 +204,13 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
                 let actor = fork {
                     vena_sqlite.run_actor(requests, db)
                 }
-                let _served = try { vena_http.serve(vena_http.ServeConfig { port, workers: 8, static_dir: "example/public", static_prefix: "/public/" })? } catch { _ => () }
+                let _served = try { vena_http.serve(vena_http.ServeConfig {
+                    port,
+                    workers: std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "8") ?? 8,
+                    static_dir: "example/public",
+                    static_prefix: "/public/",
+                    sse_heartbeat_ms: std.num.parse_u64(std.sys.Env.var("SSE_HEARTBEAT_MS") ?? "15000") ?? 15000,
+                })? } catch { _ => () }
                 std.sync.Channel.close(requests)
                 actor.join_ok()
                 std.sync.Channel.close_drain(move requests, { move request => std.sync.Sink.release(move request.reply) })

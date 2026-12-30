@@ -147,3 +147,25 @@ test "liveview form and input event helpers" {
     assert js.contains("data-vena-input")
     assert js.contains("m.patches")
 }
+
+test "sse route topic template and frame format" {
+    let app = App.new()
+    app.sse("/events/notes", "notes")
+    app.sse("/events/{room}", "room:{room}")
+    assert app.sse_topic(Request.new(.Get, "/events/notes")) == .Some("notes")
+    assert app.sse_topic(Request.new(.Get, "/events/lobby")) == .Some("room:lobby")
+    assert app.sse_topic(Request.new(.Get, "/other")) is .None
+    app.close()
+    // Mounted sub-apps keep their SSE routes under the prefix.
+    let sub = App.new()
+    sub.sse("/feed", "feed")
+    let parent = App.new()
+    parent.mount("/api", sub)
+    assert parent.sse_topic(Request.new(.Get, "/api/feed")) == .Some("feed")
+    parent.close()
+    sub.close()
+    assert sse_frame("{\"a\":1}") == "data: {\"a\":1}\n\n"
+    assert sse_frame("one\ntwo") == "data: one\ndata: two\n\n"
+    assert sse_heartbeat() == ": heartbeat\n\n"
+    assert sse_hello("notes").contains("\"topic\":\"notes\"")
+}

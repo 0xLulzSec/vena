@@ -1,9 +1,8 @@
 Package {
     name: "vena_http"
-    version: "0.1.0"
+    version: "0.4.0"
     ffi: Ffi {}
-    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
-    test_caps: [.Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
     deps: [
         Dep { name: "vena", caps: [.Clock, .Fs, .Net], allow_ffi: true }
     ]

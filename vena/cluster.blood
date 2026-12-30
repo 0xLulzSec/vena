@@ -3,21 +3,46 @@ namespace vena
 // Cluster fan-out for channels: nodes exchange newline-delimited JSON
 // frames over a plain TCP peer link. Every publish/track/leave on a
 // cluster-enabled store queues a frame in its outbox; a sync exchanges
-// outboxes + presence snapshots with one peer. Frames carry
-// "<node>:<seq>" ids and each store remembers seen ids, so a frame
-// echoed around a ring (or re-sent after a reconnect) is applied once.
+// outboxes + presence snapshots + a heartbeat with one peer. Frames
+// carry "<node>:<seq>" ids and each store remembers seen ids, so a
+// frame echoed around a ring (or re-sent after a reconnect) is
+// applied once.
 //
-//   cluster_enable(channels, "node-a")
-//   // periodically, or after publish:
+//   cluster_enable_secure(channels, "node-a", secret, 30)  // ttl secs
+//   // long-lived loops (own task each):
+//   cluster_heartbeat_loop(channels, "10.0.0.2", 9100, 5000, 0)
+//   cluster_serve_loop(channels, 9100, 0)
+//   // or one-shot:
 //   cluster_peer_sync(channels, "127.0.0.1", 9100)   // client side
 //   cluster_peer_serve_once(channels, 9100)          // accept one peer
 //
+// Auth: with a shared secret configured, every frame carries an
+// HMAC-SHA256 (hex) over kind/id/node/topic/data/users in its "auth"
+// field; a frame with a missing or wrong auth is dropped before its
+// id is remembered, so a forged frame cannot poison dedup for the
+// genuine one. With no secret, frames are unauthenticated (the old
+// behaviour) — keep that peer port on a private network. The link
+// itself is still plaintext TCP: auth proves the peer knows the
+// secret, it does not encrypt.
+//
+// Heartbeat + presence TTL: every sync sends a "heartbeat" frame
+// plus presence snapshots, and receiving any authenticated frame
+// stamps the peer's last-seen time and refreshes that peer's remote
+// presence entries. Remote presence expires once no frame from its
+// node has arrived for cluster_presence_ttl seconds (default 30,
+// 0 disables expiry): expiry runs inside the heartbeat/serve loops,
+// after every peer sync, and on demand via cluster_expire_presence /
+// channels_presence_at. The *_at variants take an explicit unix
+// "now" (the house pattern, cf. queue_pop_at) so tests need no
+// clock; frames applied through the clock-less cluster_receive are
+// stamped 0 and never expire.
+//
 // Presence is merged: channels_presence() returns local + peer users,
 // and subscribers get a fresh presence envelope when a peer snapshot
-// changes the merged list. This is a simple full-mesh gossip link, not
-// consensus: no auth/TLS on the peer port (keep it on a private
-// network), no ordering guarantee across nodes, seen-id memory is
-// bounded (oldest ids fall off, so very old replays can re-apply).
+// changes the merged list or an entry expires. This is a simple
+// full-mesh gossip link, not consensus: no ordering guarantee across
+// nodes, seen-id memory is bounded (oldest ids fall off, so very old
+// replays can re-apply).
 
 @derive(std.Json)
 pub struct ClusterFrame {
@@ -27,6 +52,7 @@ pub struct ClusterFrame {
     topic: str,
     data: str,
     users: Vec<str>,
+    auth: str = "",
 }
 
 pub fn cluster_enable(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, node_id: str) {
@@ -35,8 +61,80 @@ pub fn cluster_enable(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, n
     })
 }
 
+// Enable with frame auth + presence TTL (seconds; 0 = never expire).
+// Returns false (and changes nothing) for an empty secret: a secure
+// enable with no secret would silently be the unauthenticated mode.
+pub fn cluster_enable_secure(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, node_id: str, secret: str, presence_ttl: u64) -> bool {
+    if secret.is_empty() { return false }
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        store.node_id = node_id.clone()
+        store.cluster_secret = secret.clone()
+        store.cluster_presence_ttl = presence_ttl
+        true
+    })
+}
+
+pub fn cluster_set_presence_ttl(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, presence_ttl: u64) {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        store.cluster_presence_ttl = presence_ttl
+    })
+}
+
 pub fn cluster_node_id(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) -> str {
     std.sync.Shared.with_mutex(channels, { mut store => store.node_id.clone() })
+}
+
+// Unix time the newest authenticated frame from `node` arrived,
+// .None if that peer has never been heard from (or only through the
+// clock-less cluster_receive, which stamps 0).
+pub fn cluster_peer_last_seen(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, node: str) -> Option<u64> {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        for peer in store.cluster_peer_seen {
+            if peer.0 == node && peer.1 > 0 { return .Some(peer.1) }
+        }
+        .None
+    })
+}
+
+// --- frame signing ---
+
+priv fn cluster_auth_for(secret: str, kind: str, id: str, node: str, topic: str, data: str, users: Vec<str>) -> str {
+    if secret.is_empty() { return "" }
+    // Length-prefixed fields so no field boundary can be shifted.
+    let material: str = "vena-cluster-v1"
+    for field in [kind.clone(), id.clone(), node.clone(), topic.clone(), data.clone()] {
+        material.push("|${field.len()}:${field}")
+    }
+    material.push("|${users.len()}")
+    for user in users {
+        material.push("|${user.len()}:${user}")
+    }
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(secret))
+    mac.update(std.bytes.of_str(material))
+    let digest: Vec<u8> = []
+    for b in mac.finish() { digest.push(b) }
+    std.enc.hex_str(digest)
+}
+
+// Constant-time equality for auth tags (lengths are not secret).
+priv fn cluster_auth_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i)).to_u64()
+        i += 1
+    }
+    diff == 0
+}
+
+// One signed frame as a JSON line (no trailing newline). Shared by
+// channels.blood (pub/presence) and the heartbeat below.
+priv fn cluster_frame_json(secret: str, kind: str, id: str, node: str, topic: str, data: str, users: Vec<str>) -> str {
+    let auth: str = cluster_auth_for(secret, kind, id, node, topic, data, users)
+    let parts: Vec<str> = []
+    for user in users { parts.push(std.json.encode<str>(user)) }
+    "{\"kind\":${std.json.encode<str>(kind)},\"id\":${std.json.encode<str>(id)},\"node\":${std.json.encode<str>(node)},\"topic\":${std.json.encode<str>(topic)},\"data\":${std.json.encode<str>(data)},\"users\":[${std.text.join(parts, ",")}],\"auth\":${std.json.encode<str>(auth)}}"
 }
 
 // Frames waiting to go to peers (drains the outbox).
@@ -59,33 +157,66 @@ priv fn cluster_remember(mut store: ChannelStore, id: str) -> bool {
     true
 }
 
-// Apply one frame from a peer. Returns true when it was new (false =
-// duplicate/invalid, dropped). Broadcasts deliver locally but are NOT
-// re-queued to the outbox — dedup ids make ring topologies safe when
-// the app forwards frames itself via cluster_drain_outbox on the
-// receiving node only for locally-originated events.
-pub fn cluster_receive(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, frame_text: str) -> bool {
+// Stamp `node` as heard-from at `now` and refresh its remote
+// presence entries, so presence lives exactly as long as heartbeats
+// (or any other authenticated frame) keep arriving.
+priv fn cluster_touch_peer(mut store: ChannelStore, node: str, now: u64) {
+    if now == 0 { return }
+    let kept: Vec<(str, u64)> = []
+    for peer in store.cluster_peer_seen {
+        if peer.0 != node { kept.push((peer.0.clone(), peer.1)) }
+    }
+    kept.push((node.clone(), now))
+    store.cluster_peer_seen = kept
+    let refreshed: Vec<(str, str, str, u64)> = []
+    for remote in store.remote_presence {
+        if remote.0 == node {
+            refreshed.push((remote.0.clone(), remote.1.clone(), remote.2.clone(), now))
+        } else {
+            refreshed.push((remote.0.clone(), remote.1.clone(), remote.2.clone(), remote.3))
+        }
+    }
+    store.remote_presence = refreshed
+}
+
+// Apply one frame from a peer at unix time `now`. Returns true when
+// it was new and authenticated (false = duplicate/invalid/forged,
+// dropped). Broadcasts deliver locally but are NOT re-queued to the
+// outbox — dedup ids make ring topologies safe when the app forwards
+// frames itself via cluster_drain_outbox on the receiving node only
+// for locally-originated events.
+pub fn cluster_receive_at(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, frame_text: str, now: u64) -> bool {
     let frame = try { std.json.decode<ClusterFrame>(frame_text)? } catch { _ => return false }
     std.sync.Shared.with_mutex(channels, { mut store =>
         if frame.node == store.node_id && !store.node_id.is_empty() {
             return false
         }
+        if !store.cluster_secret.is_empty() {
+            let expected: str = cluster_auth_for(store.cluster_secret, frame.kind, frame.id, frame.node, frame.topic, frame.data, frame.users)
+            if !cluster_auth_eq(frame.auth, expected) {
+                return false
+            }
+        }
         if !cluster_remember(mut store, frame.id) {
             return false
+        }
+        cluster_touch_peer(mut store, frame.node, now)
+        if frame.kind == "heartbeat" {
+            return true
         }
         if frame.kind == "pub" {
             let _sent: u64 = deliver(mut store, frame.topic, envelope("broadcast", frame.topic, frame.data))
             return true
         }
         if frame.kind == "presence" {
-            let kept: Vec<(str, str, str)> = []
+            let kept: Vec<(str, str, str, u64)> = []
             for remote in store.remote_presence {
                 if !(remote.0 == frame.node && remote.1 == frame.topic) {
-                    kept.push((remote.0.clone(), remote.1.clone(), remote.2.clone()))
+                    kept.push((remote.0.clone(), remote.1.clone(), remote.2.clone(), remote.3))
                 }
             }
             for user in frame.users {
-                kept.push((frame.node.clone(), frame.topic.clone(), user.clone()))
+                kept.push((frame.node.clone(), frame.topic.clone(), user.clone(), now))
             }
             store.remote_presence = kept
             broadcast_presence(mut store, frame.topic)
@@ -95,9 +226,83 @@ pub fn cluster_receive(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, 
     })
 }
 
-// Presence snapshot frames for every topic this node tracks locally.
+// Clock-less receive: presence stamped 0, never expires. Prefer
+// cluster_receive_at / the peer sync paths, which stamp real time.
+pub fn cluster_receive(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, frame_text: str) -> bool {
+    cluster_receive_at(channels, frame_text, 0)
+}
+
+// --- presence TTL expiry ---
+
+// Drop remote presence whose node has been silent for at least the
+// configured TTL at unix time `now`; subscribers of affected topics
+// get a fresh presence envelope. Returns entries removed.
+pub fn cluster_expire_presence_at(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, now: u64) -> u64 {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        if store.cluster_presence_ttl == 0 || now == 0 { return 0 }
+        let kept: Vec<(str, str, str, u64)> = []
+        let affected: Vec<str> = []
+        let removed: u64 = 0
+        for remote in store.remote_presence {
+            if remote.3 > 0 && now >= remote.3 && now - remote.3 >= store.cluster_presence_ttl {
+                removed += 1
+                let seen_topic: bool = false
+                for topic in affected {
+                    if topic == remote.1 { seen_topic = true }
+                }
+                if !seen_topic { affected.push(remote.1.clone()) }
+            } else {
+                kept.push((remote.0.clone(), remote.1.clone(), remote.2.clone(), remote.3))
+            }
+        }
+        if removed > 0 {
+            store.remote_presence = kept
+            for topic in affected {
+                broadcast_presence(mut store, topic)
+            }
+        }
+        removed
+    })
+}
+
+pub fn cluster_expire_presence(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) -> u64 needs { std.sys.Clock } {
+    cluster_expire_presence_at(channels, unix_now())
+}
+
+// Merged presence after expiring stale remote entries at `now`.
+pub fn channels_presence_at(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, topic: str, now: u64) -> Vec<str> {
+    let _removed: u64 = cluster_expire_presence_at(channels, now)
+    channels_presence(channels, topic)
+}
+
+// --- heartbeat + presence snapshots ---
+
+priv fn cluster_queue_heartbeat(mut store: ChannelStore) {
+    if store.node_id.is_empty() { return }
+    store.cluster_seq += 1
+    let id: str = "${store.node_id}:${store.cluster_seq}"
+    store.cluster_seen.push(id.clone())
+    store.cluster_outbox.push(cluster_frame_json(store.cluster_secret, "heartbeat", id, store.node_id, "", "", []))
+}
+
+// A single signed heartbeat frame for this node (also queued by every
+// peer sync). Empty when cluster is not enabled.
+pub fn cluster_heartbeat_frame(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) -> str {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let before: u64 = store.cluster_outbox.len()
+        cluster_queue_heartbeat(mut store)
+        if store.cluster_outbox.len() == before { return "" }
+        let frame: str = store.cluster_outbox[store.cluster_outbox.len() - 1].clone()
+        store.cluster_outbox = store.cluster_outbox.slice(0, before)
+        frame
+    })
+}
+
+// Heartbeat + presence snapshot frames for every topic this node
+// tracks locally, plus anything already queued in the outbox.
 pub fn cluster_presence_frames(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) -> Vec<str> {
     std.sync.Shared.with_mutex(channels, { mut store =>
+        cluster_queue_heartbeat(mut store)
         let topics: Vec<str> = store.presence_topics.clone()
         for topic in topics {
             cluster_queue_presence(mut store, topic)
@@ -128,9 +333,9 @@ priv fn cluster_send_frames(fd: std.os.Fd, frames: Vec<str>) -> bool needs { std
     true
 }
 
-// Read frames until the peer's "end" line (or EOF); apply each.
-// Returns how many frames were new.
-priv fn cluster_read_frames(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, fd: std.os.Fd) -> u64 needs { std.sys.Net } {
+// Read frames until the peer's "end" line (or EOF); apply each,
+// stamped with the wall clock. Returns how many frames were new.
+priv fn cluster_read_frames(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, fd: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
     let applied: u64 = 0
     let buffer: str = ""
     while buffer.len() < 16777216 {
@@ -139,7 +344,7 @@ priv fn cluster_read_frames(channels: std.sync.Shared<std.sync.Mutex<ChannelStor
             let line: str = buffer[0..nl].clone()
             buffer = buffer[nl + 1..buffer.len()].clone()
             if line == "end" { return applied }
-            if !line.is_empty() && cluster_receive(channels, line) {
+            if !line.is_empty() && cluster_receive_at(channels, line, unix_now()) {
                 applied += 1
             }
             continue
@@ -152,27 +357,74 @@ priv fn cluster_read_frames(channels: std.sync.Shared<std.sync.Mutex<ChannelStor
     applied
 }
 
-// Client side of one peer sync: connect, send outbox + presence,
-// then read and apply the peer's frames. Returns frames applied,
-// or .None when the peer is unreachable.
-pub fn cluster_peer_sync(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, host: str, port: u64) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
+// Client side of one peer sync: connect, send heartbeat + outbox +
+// presence, then read and apply the peer's frames, then expire any
+// remote presence that has gone stale. Returns frames applied, or
+// .None when the peer is unreachable.
+pub fn cluster_peer_sync(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, host: str, port: u64) -> Option<u64> needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     let fd = try { std.os.tcp_connect(cluster_parse_ipv4(host), port.to_u16(), .None)? } catch { _ => return .None }
     defer std.os.close_quiet(move fd)
     let frames: Vec<str> = cluster_presence_frames(channels)
     if !cluster_send_frames(fd, frames) { return .None }
-    .Some(cluster_read_frames(channels, fd))
+    let applied: u64 = cluster_read_frames(channels, fd)
+    let _removed: u64 = cluster_expire_presence(channels)
+    .Some(applied)
+}
+
+priv fn cluster_serve_conn(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, conn: std.os.Fd) -> u64 needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let applied: u64 = cluster_read_frames(channels, conn)
+    let frames: Vec<str> = cluster_presence_frames(channels)
+    let _sent: bool = cluster_send_frames(conn, frames)
+    let _removed: u64 = cluster_expire_presence(channels)
+    applied
 }
 
 // Server side: listen on port, accept ONE peer sync, reply with this
-// node's outbox + presence. Run it in a loop (own task) for a
-// long-lived peer link. Returns frames applied, .None on bind error.
-pub fn cluster_peer_serve_once(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, port: u64) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
+// node's heartbeat + outbox + presence. Returns frames applied,
+// .None on bind/accept error.
+pub fn cluster_peer_serve_once(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, port: u64) -> Option<u64> needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     let listener = try { std.os.tcp_listen(0, port.to_u16(), 16)? } catch { _ => return .None }
     defer std.os.close_quiet(move listener)
     let conn = try { std.os.accept(listener)? } catch { _ => return .None }
     defer std.os.close_quiet(move conn)
-    let applied: u64 = cluster_read_frames(channels, conn)
-    let frames: Vec<str> = cluster_presence_frames(channels)
-    let _sent: bool = cluster_send_frames(conn, frames)
-    .Some(applied)
+    .Some(cluster_serve_conn(channels, conn))
+}
+
+// Server loop: accept peer syncs on one listener, expiring stale
+// presence between accepts. `rounds` 0 serves forever; otherwise
+// stops after that many accepted peers. Returns peers served.
+pub fn cluster_serve_loop(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, port: u64, rounds: u64) -> u64 needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let listener = try { std.os.tcp_listen(0, port.to_u16(), 16)? } catch { _ => return 0 }
+    defer std.os.close_quiet(move listener)
+    let served: u64 = 0
+    while rounds == 0 || served < rounds {
+        let conn = try { std.os.accept(listener)? } catch { _ => break }
+        let _applied: u64 = cluster_serve_conn(channels, conn)
+        std.os.close_quiet(move conn)
+        served += 1
+    }
+    served
+}
+
+// Client heartbeat loop: sync with one peer every `interval_ms`
+// (heartbeat + presence + outbox each round, stale presence expired
+// each round even when the peer is unreachable — that is what makes
+// a dead peer's presence disappear). `rounds` 0 runs forever;
+// otherwise stops after that many rounds. Returns successful syncs.
+pub fn cluster_heartbeat_loop(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, host: str, port: u64, interval_ms: u64, rounds: u64) -> u64 needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let ok_rounds: u64 = 0
+    let round: u64 = 0
+    while rounds == 0 || round < rounds {
+        match cluster_peer_sync(channels, host, port) {
+            .Some(_) => ok_rounds += 1,
+            .None => {
+                let _removed: u64 = cluster_expire_presence(channels)
+            }
+        }
+        round += 1
+        if (rounds == 0 || round < rounds) && interval_ms > 0 {
+            std.time.sleep(std.time.Duration { ns: (interval_ms * 1000000).to_i64() })
+        }
+    }
+    ok_rounds
 }

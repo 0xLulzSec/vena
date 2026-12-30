@@ -216,10 +216,23 @@ pub struct WsRoute {
     handler: fn(Context, str) -> str,
 }
 
+// Long-lived Server-Sent Events route: the adapter keeps the
+// connection open and streams channels.publish envelopes for
+// `topic` (a template: "{param}" placeholders fill from the route
+// params, e.g. app.sse("/events/{room}", "room:{room}")). An
+// optional GET handler on the same pattern supplies the initial
+// event batch (Response.sse); without one the stream starts with
+// a hello event. See channels.blood (App.sse / App.sse_topic).
+pub struct SseRoute {
+    pattern: str,
+    topic: str,
+}
+
 pub struct App {
     routes: Vec<Route> = [],
     pages: Vec<PageRoute> = [],
     ws_routes: Vec<WsRoute> = [],
+    sse_routes: Vec<SseRoute> = [],
     live_routes: Vec<LiveRoute> = [],
     befores: Vec<fn(Context) -> Option<Response>> = [],
     afters: Vec<fn(Context, move Response) -> Response> = [],
@@ -358,7 +371,7 @@ priv fn make_ctx_at(app: App, move request: Request, params: Vec<(str, str)>, no
 }
 
 pub fn App.new() -> App {
-    App { routes: [], pages: [], ws_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, channels: .None, admin: .None, security: .None, now: 0 }
+    App { routes: [], pages: [], ws_routes: [], sse_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, channels: .None, admin: .None, security: .None, now: 0 }
 }
 
 // API route handlers, Next.js route.ts style.
@@ -443,6 +456,12 @@ pub fn App.mount(mut app: App, prefix: str, sub: App) {
         let page: fn(Context) -> str = page_route.page
         app.pages.push(PageRoute { pattern: join_path(prefix, page_route.pattern), page })
         j += 1
+    }
+    let k: u64 = 0
+    while k < sub.sse_routes.len() {
+        let sse_route = sub.sse_routes[k].clone()
+        app.sse_routes.push(SseRoute { pattern: join_path(prefix, sse_route.pattern), topic: sse_route.topic.clone() })
+        k += 1
     }
     // sub is borrowed: caller still owns it and closes it after mount.
 }

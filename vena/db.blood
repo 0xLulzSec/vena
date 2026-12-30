@@ -360,6 +360,11 @@ pub fn Context.db_count(c: Context, table: str) -> u64 {
 // the core stays dependency-free. Context carries it like the memory db.
 pub struct SqliteConn {
     raw: u64 = 0,
+    // Driver bookkeeping (vena-sqlite): where to reopen on reconnect,
+    // whether the handle is a query_only reader, reconnects so far.
+    path: str = "",
+    readonly: bool = false,
+    reconnects: u64 = 0,
 }
 
 // DB actor protocol: stored handlers cannot call FFI/services, so they
