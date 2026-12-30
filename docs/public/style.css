@@ -151,3 +151,10 @@ pre { max-width: 100%; }
   .topnav a:nth-child(2) { display: none; }
   .hero-actions .button { flex: 1 1 auto; text-align: center; }
 }
+
+/* Clean scrollbars */
+html, body { overflow-x: hidden; }
+.sidebar, table, pre { scrollbar-width: thin; scrollbar-color: #3a3a3a transparent; }
+.sidebar::-webkit-scrollbar, table::-webkit-scrollbar, pre::-webkit-scrollbar { width: 6px; height: 6px; }
+.sidebar::-webkit-scrollbar-thumb, table::-webkit-scrollbar-thumb, pre::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 999px; }
+.sidebar::-webkit-scrollbar-track, table::-webkit-scrollbar-track, pre::-webkit-scrollbar-track { background: transparent; }
