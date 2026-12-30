@@ -225,3 +225,118 @@ pub fn run_actor(requests: std.sync.Channel<vena.DbRequest>, db: std.sync.Shared
         }
     }
 }
+
+// ---- reader pool: one writer actor + N reader actors ----
+//
+// WAL mode lets readers run concurrently with the single writer.
+// run_pool owns the routing loop: read ops (find/all/where/count)
+// round-robin across reader connections, write ops (insert/update/
+// delete and anything unknown) serialize on the writer. Handlers see
+// the same DbRequest channel as run_actor; nothing else changes.
+//
+//   let requests = Channel.new<DbRequest>(128)
+//   scope {
+//       let pool = fork { vena_sqlite.run_pool(requests, "app.db", 4) }
+//       ... serve ...
+//       Channel.close(requests); pool.join_ok()
+//   }
+//
+// Needs std.tasks.Tasks (PoolTasks at the root) plus Sqlite.
+// Readers open with query_only=on, so a misrouted write fails in
+// SQLite instead of corrupting the read path. ":memory:" cannot be
+// pooled (each connection would see its own database); readers=0
+// degrades to a single writer actor.
+
+pub fn is_read_op(op: str) -> bool {
+    op == "find" || op == "all" || op == "where" || op == "count"
+}
+
+pub fn open_readonly(path: str) -> std.sync.Shared<std.sync.Mutex<vena.SqliteConn>> needs { Sqlite } {
+    let db = open(path)
+    let _ = exec_sql(db, "pragma query_only=on")
+    db
+}
+
+priv fn forward(sink: std.sync.Sink<vena.DbRequest>, move request: vena.DbRequest) {
+    let shared = std.sync.Sink.share(sink)
+    match shared.send(move request) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => reject(move item),
+        .Err(.Closed { item }) => reject(move item),
+    }
+    std.sync.Sink.release(move shared)
+}
+
+priv fn reject(move request: vena.DbRequest) {
+    let vena.DbRequest { reply, .. } = move request
+    let _ = reply.send(vena.DbReply { id: 0, rows: [], ok: false, count: 0 })
+    std.sync.Sink.release(move reply)
+}
+
+pub fn run_pool(requests: std.sync.Channel<vena.DbRequest>, path: str, readers: u64) needs { Sqlite, std.tasks.Tasks } {
+    let writer_db = open(path)
+    let writer_channel = std.sync.Channel.new<vena.DbRequest>(128)
+    let writer_sink = writer_channel.sink()
+    let reader_sinks: Vec<std.sync.Sink<vena.DbRequest>> = []
+    let reader_channels: Vec<std.sync.Channel<vena.DbRequest>> = []
+    let reader_dbs: Vec<std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>> = []
+    let setup: u64 = 0
+    while setup < readers {
+        let reader_channel = std.sync.Channel.new<vena.DbRequest>(128)
+        reader_sinks.push(reader_channel.sink())
+        reader_channels.push(move reader_channel)
+        reader_dbs.push(open_readonly(path))
+        setup += 1
+    }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        tasks.push(fork { run_actor(writer_channel, writer_db) })
+        let i: u64 = 0
+        while i < readers {
+            tasks.push(fork { run_actor(reader_channels[i], reader_dbs[i]) })
+            i += 1
+        }
+        let next_reader: u64 = 0
+        let running: bool = true
+        while running {
+            let received: Option<vena.DbRequest> = try { .Some(requests.recv()?) } catch { _ => .None }
+            match move received {
+                .None => running = false,
+                .Some(request) => {
+                    if is_read_op(request.op) && !reader_sinks.is_empty() {
+                        let sink = reader_sinks[next_reader % reader_sinks.len()]
+                        next_reader += 1
+                        forward(sink, move request)
+                    } else {
+                        forward(writer_sink, move request)
+                    }
+                }
+            }
+        }
+        // Releasing every sink closes the actor channels once drained.
+        std.sync.Sink.release(move writer_sink)
+        for sink in move reader_sinks {
+            std.sync.Sink.release(move sink)
+        }
+        for task in move tasks {
+            task.join_ok()
+        }
+    }
+    std.sync.Channel.close_drain(move writer_channel, { move request => reject(move request) })
+    for channel in move reader_channels {
+        std.sync.Channel.close_drain(move channel, { move request => reject(move request) })
+    }
+    close(writer_db)
+    std.sync.Shared.release_mutex(move writer_db)
+    for db in move reader_dbs {
+        close(db)
+        std.sync.Shared.release_mutex(move db)
+    }
+}
+
+// Owning variant for pools: consumes the channel, releasing it when
+// the actor loop ends (all sinks released and queue drained).
+pub fn run_actor_owned(move requests: std.sync.Channel<vena.DbRequest>, db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) needs { Sqlite } {
+    run_actor(requests, db)
+    std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
+}

@@ -1,0 +1,142 @@
+namespace vena
+
+// Persistent queue: an append-only JSON-lines event log on disk.
+// Every push/pop/fail through the queue_persist_* API appends one
+// event before/while mutating the in-memory store, so reopening the
+// file replays the queue exactly — pending jobs, run_at delays,
+// attempt counts, and dead letters all survive a restart.
+//
+//   let q = queue_persist_open("jobs.log")?   // replays if present
+//   queue_persist_push_at(q, "jobs.log", "send-email", payload, run_at, 3)?
+//   let job = queue_persist_pop_at(q, "jobs.log", vena.unix_now())?
+//   queue_persist_fail(q, "jobs.log", job, vena.unix_now(), 10)?
+//   queue_persist_compact(q, "jobs.log")?     // snapshot, truncate log
+//
+// Semantics: at-least-once. A job popped but not finished before a
+// crash is gone from the log's pending set only if its pop event was
+// appended — workers that need redelivery should queue_persist_fail
+// on error and treat pop as claim. Appends rewrite the file
+// atomically (read + write_atomic) rather than O_APPEND, which keeps
+// the log crash-consistent at the cost of O(file) per event; compact
+// periodically. Single-writer: one process owns the file.
+
+@derive(std.Json)
+pub struct QueueEvent {
+    kind: str,
+    id: u64,
+    name: str,
+    payload: str,
+    run_at: u64,
+    attempts: u64,
+    max_attempts: u64,
+    dead: bool,
+}
+
+priv fn queue_event_line(kind: str, job: Job, dead: bool) -> str {
+    std.json.encode<QueueEvent>(QueueEvent {
+        kind: kind.clone(), id: job.id, name: job.name.clone(), payload: job.payload.clone(),
+        run_at: job.run_at, attempts: job.attempts, max_attempts: job.max_attempts, dead,
+    })
+}
+
+priv fn queue_log_append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${existing}${line}\n"))?
+}
+
+// Open (or create) a persistent queue: replay the event log into a
+// fresh store. A missing file is an empty queue.
+pub fn queue_persist_open(path: str) -> std.sync.Shared<std.sync.Mutex<QueueStore>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let queue = queue_open()
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if text.is_empty() { return queue }
+    std.sync.Shared.with_mutex(queue, { mut store =>
+        for line in text.split("\n") {
+            if line.is_empty() { continue }
+            let event = try { std.json.decode<QueueEvent>(line)? } catch { _ => continue }
+            if event.id >= store.next_id { store.next_id = event.id + 1 }
+            if event.kind == "push" || event.kind == "fail" {
+                let kept: Vec<Job> = []
+                for job in store.jobs {
+                    if job.id != event.id { kept.push(job.clone()) }
+                }
+                store.jobs = kept
+                let job = Job { name: event.name.clone(), payload: event.payload.clone(), id: event.id, run_at: event.run_at, attempts: event.attempts, max_attempts: event.max_attempts }
+                if event.dead {
+                    store.dead.push(job)
+                } else {
+                    store.jobs.push(job)
+                }
+            }
+            if event.kind == "pop" {
+                let kept: Vec<Job> = []
+                for job in store.jobs {
+                    if job.id != event.id { kept.push(job.clone()) }
+                }
+                store.jobs = kept
+                store.done += 1
+            }
+            if event.kind == "snapshot" {
+                store.jobs = []
+                store.dead = []
+                store.done = event.attempts
+                store.next_id = event.id
+            }
+        }
+    })
+    queue
+}
+
+pub fn queue_persist_push_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, name: str, payload: str, run_at: u64, max_attempts: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id: u64 = queue_push_at(queue, name, payload, run_at, max_attempts)
+    queue_log_append(path, queue_event_line("push", Job { name: name.clone(), payload: payload.clone(), id, run_at, attempts: 0, max_attempts }, false))?
+    id
+}
+
+pub fn queue_persist_push(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, name: str, payload: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    queue_persist_push_at(queue, path, name, payload, 0, 0)
+}
+
+// Pop + record the claim. The pop event is appended after the job is
+// chosen; a crash between the two redelivers the job (at-least-once).
+pub fn queue_persist_pop_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, now: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let job = queue_pop_at(queue, now) ?? return .None
+    queue_log_append(path, queue_event_line("pop", job, false))?
+    .Some(job)
+}
+
+pub fn queue_persist_fail(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, job: Job, now: u64, base_backoff: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let requeued: bool = queue_fail(queue, job, now, base_backoff)
+    // Re-read the stored copy so the log carries final attempts/run_at.
+    let stored: Option<Job> = std.sync.Shared.with_mutex(queue, { mut store =>
+        let found: Option<Job> = .None
+        for candidate in store.jobs {
+            if candidate.id == job.id { found = .Some(candidate.clone()) }
+        }
+        for candidate in store.dead {
+            if candidate.id == job.id { found = .Some(candidate.clone()) }
+        }
+        found
+    })
+    if stored is .Some(final_job) {
+        queue_log_append(path, queue_event_line("fail", final_job, !requeued))?
+    }
+    requeued
+}
+
+// Rewrite the log as a snapshot of current state (pending + dead),
+// dropping history. Safe to call while the queue is in use by this
+// process; the write is atomic.
+pub fn queue_persist_compact(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = std.sync.Shared.with_mutex(queue, { mut store =>
+        let out: str = "${queue_event_line("snapshot", Job { name: "", payload: "", id: store.next_id, run_at: 0, attempts: store.done, max_attempts: 0 }, false)}\n"
+        for job in store.jobs {
+            out.push("${queue_event_line("push", job, false)}\n")
+        }
+        for job in store.dead {
+            out.push("${queue_event_line("push", job, true)}\n")
+        }
+        out.clone()
+    })
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}

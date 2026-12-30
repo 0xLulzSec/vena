@@ -20,12 +20,74 @@ namespace vena
 // Forms POST application/x-www-form-urlencoded and redirect (303) to
 // the list. Column kinds map to inputs: boolean -> checkbox,
 // integer/real -> number, everything else -> text. Primary keys and
-// timestamps are shown but not editable. No auth is built in: guard
-// the mount with before-middleware (session check) in your app.
+// timestamps are shown but not editable. Lists paginate (?page=,
+// ?per_page=) and search (?q= matches any column, case-insensitive).
+// Invalid forms re-render with errors (422) instead of writing:
+// required text must be non-empty, integer/real must parse, unique
+// columns must not collide with another row.
+//
+// Multi-model admin: several tables under one mount, with an index.
+//
+//   let admin = vena.admin_new([notes, users])
+//   admin.page_size(10)
+//   admin.guard(my_auth_guard)  // fn(Context) -> Option<Response>;
+//                               // .Some(resp) blocks, .None allows
+//   app.mount("/admin", admin.app_db())
+//   // /admin          index of models with row counts
+//   // /admin/notes    list (search + pagination), /admin/notes/new,
+//   // /admin/notes/{id}, /admin/notes/{id}/edit, POST create/update/delete
+//
+// admin_app/admin_app_db keep the original single-table routes
+// (/admin, /admin/new, /admin/{id}, ...) unchanged. The guard hook
+// also works there via admin_new([table]).app(store), which uses the
+// multi-model routes; or guard any mount with before-middleware.
 
 pub struct AdminConfig {
     table: Table,
+    tables: Vec<Table> = [],
     base: str = "",
+    page_size: u64 = 25,
+    guard: Option<fn(Context) -> Option<Response>> = .None,
+}
+
+// Builder for a multi-model admin (also usable with one table).
+pub struct Admin {
+    tables: Vec<Table>,
+    page_size: u64 = 25,
+    guard: Option<fn(Context) -> Option<Response>> = .None,
+}
+
+pub fn admin_new(tables: Vec<Table>) -> Admin {
+    Admin { tables: tables.clone(), page_size: 25, guard: .None }
+}
+
+pub fn Admin.page_size(mut admin: Admin, size: u64) {
+    admin.page_size = if size == 0 { 25 } else { size }
+}
+
+// Auth guard hook: return .Some(response) to block (e.g. 401 or a
+// login redirect), .None to let the admin handler run. Runs before
+// every admin route, index included. Check the session via Context.
+pub fn Admin.guard(mut admin: Admin, hook: fn(Context) -> Option<Response>) {
+    admin.guard = .Some(hook)
+}
+
+pub fn Admin.app(admin: Admin, move store: std.sync.Shared<std.sync.Mutex<MemoryDb>>) -> App {
+    let app = admin_multi_routes(admin)
+    app.with_db(move store)
+    move app
+}
+
+pub fn Admin.app_db(admin: Admin) -> App {
+    admin_multi_routes(admin)
+}
+
+pub fn admin_multi_app(tables: Vec<Table>, move store: std.sync.Shared<std.sync.Mutex<MemoryDb>>) -> App {
+    admin_new(tables).app(move store)
+}
+
+pub fn admin_multi_app_db(tables: Vec<Table>) -> App {
+    admin_new(tables).app_db()
 }
 
 pub fn admin_app(table: Table, move store: std.sync.Shared<std.sync.Mutex<MemoryDb>>) -> App {
@@ -38,17 +100,72 @@ pub fn admin_app_db(table: Table) -> App {
     admin_routes(table)
 }
 
+priv fn admin_config_of(admin: Admin) -> AdminConfig {
+    let first: Table = if admin.tables.is_empty() { Table.new("") } else { admin.tables[0].clone() }
+    AdminConfig { table: first, tables: admin.tables.clone(), base: "", page_size: admin.page_size, guard: admin.guard }
+}
+
 priv fn admin_routes(table: Table) -> App {
     let app = App.new()
-    app.admin = .Some(AdminConfig { table: table.clone(), base: "" })
+    app.admin = .Some(AdminConfig { table: table.clone(), tables: [table.clone()], base: "", page_size: 25, guard: .None })
     app.get("/", admin_list)
-    app.get("/new", admin_new)
+    app.get("/new", admin_new_form)
     app.post("/", admin_create)
     app.get("/{id}", admin_detail)
     app.get("/{id}/edit", admin_edit)
     app.post("/{id}", admin_update)
     app.post("/{id}/delete", admin_delete)
     move app
+}
+
+priv fn admin_multi_routes(admin: Admin) -> App {
+    let app = App.new()
+    app.admin = .Some(admin_config_of(admin))
+    app.get("/", admin_index)
+    app.get("/{model}", admin_list)
+    app.get("/{model}/new", admin_new_form)
+    app.post("/{model}", admin_create)
+    app.get("/{model}/{id}", admin_detail)
+    app.get("/{model}/{id}/edit", admin_edit)
+    app.post("/{model}/{id}", admin_update)
+    app.post("/{model}/{id}/delete", admin_delete)
+    move app
+}
+
+// .Some(blocking response) when the guard hook rejects the request.
+priv fn admin_guard(c: Context) -> Option<Response> {
+    let guard: Option<fn(Context) -> Option<Response>> = match c.admin.clone() {
+        .Some(cfg) => cfg.guard.clone(),
+        .None => .None,
+    }
+    let blocked: Option<Response> = match guard {
+        .Some(hook) => hook(c).clone(),
+        .None => .None,
+    }
+    blocked
+}
+
+// Resolve the table for this request: {model} param in multi-model
+// mounts, the single configured table otherwise. .None = unknown model.
+priv fn admin_table(c: Context) -> Option<Table> {
+    let cfg = admin_config(c)
+    match c.param("model") {
+        .None => .Some(cfg.table.clone()),
+        .Some(model) => {
+            for table in cfg.tables {
+                if table.name == model { return .Some(table.clone()) }
+            }
+            .None
+        }
+    }
+}
+
+// URL prefix for a model's routes ("" path segment in single mounts).
+priv fn admin_model_base(cfg: AdminConfig, c: Context) -> str {
+    match c.param("model") {
+        .Some(model) => "${cfg.base}/${model}",
+        .None => cfg.base.clone(),
+    }
 }
 
 // --- data access: in-memory store if present, else DB actor ---
@@ -127,6 +244,79 @@ priv fn fields_from_form(table: Table, form: Vec<(str, str)>) -> Vec<(str, DbVal
     out
 }
 
+// --- validation ---
+
+// (column, message) errors for a submitted form. exclude_id is the
+// row being updated (0 on create) so unique checks skip itself.
+priv fn validate_form(c: Context, table: Table, form: Vec<(str, str)>, exclude_id: i64) -> Vec<(str, str)> {
+    let errors: Vec<(str, str)> = []
+    for col in table.columns {
+        if !editable(col) { continue }
+        let raw: str = form_value(form, col.name) ?? ""
+        if col.kind == "integer" && !raw.is_empty() && (try { std.num.parse_i64(raw)?; true } catch { _ => false }) == false {
+            errors.push((col.name.clone(), "${col.name} must be a whole number"))
+            continue
+        }
+        if col.kind == "real" && !raw.is_empty() && (try { std.num.parse_f64(raw)?; true } catch { _ => false }) == false {
+            errors.push((col.name.clone(), "${col.name} must be a number"))
+            continue
+        }
+        if !col.nullable && col.kind != "boolean" && raw.is_empty() {
+            errors.push((col.name.clone(), "${col.name} is required"))
+            continue
+        }
+        if col.unique && !raw.is_empty() {
+            for row in admin_rows(c, table.name) {
+                if row.int("id") != exclude_id && cell_text(row.clone(), col.clone()) == raw {
+                    errors.push((col.name.clone(), "${col.name} is already taken"))
+                }
+            }
+        }
+    }
+    errors
+}
+
+priv fn field_error(errors: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in errors {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+// --- search + pagination ---
+
+priv fn lower(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let ch: str = text[i..i + 1].clone()
+        out = "${out}${match ch {
+            "A" => "a", "B" => "b", "C" => "c", "D" => "d", "E" => "e",
+            "F" => "f", "G" => "g", "H" => "h", "I" => "i", "J" => "j",
+            "K" => "k", "L" => "l", "M" => "m", "N" => "n", "O" => "o",
+            "P" => "p", "Q" => "q", "R" => "r", "S" => "s", "T" => "t",
+            "U" => "u", "V" => "v", "W" => "w", "X" => "x", "Y" => "y",
+            "Z" => "z", _ => ch.clone(),
+        }}"
+        i += 1
+    }
+    out
+}
+
+priv fn row_matches(row: Row, table: Table, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let want: str = lower(needle)
+    for col in table.columns {
+        if lower(cell_text(row.clone(), col.clone())).contains(want) { return true }
+    }
+    false
+}
+
+priv fn query_u64(c: Context, name: str, fallback: u64) -> u64 {
+    let parsed: u64 = std.num.parse_u64(c.query(name) ?? "") ?? 0
+    if parsed == 0 { fallback } else { parsed }
+}
+
 // --- rendering (template components, escaped by default) ---
 
 priv fn admin_shell(title: str, body: Html) -> Response {
@@ -152,95 +342,191 @@ priv fn cell_text(row: Row, col: Column) -> str {
 }
 
 priv fn admin_config(c: Context) -> AdminConfig {
-    c.admin.clone() ?? AdminConfig { table: Table.new(""), base: "".clone() }
+    c.admin.clone() ?? AdminConfig { table: Table.new(""), tables: [], base: "".clone(), page_size: 25, guard: .None }
+}
+
+priv fn admin_404() -> Response {
+    Response.html(404, "<!doctype html><h1>Not found</h1>")
+}
+
+priv fn admin_index(c: Context) -> Response {
+    match admin_guard(c) {
+        .Some(blocked) => return blocked,
+        .None => (),
+    }
+    let cfg = admin_config(c)
+    let items: Vec<Html> = []
+    for table in cfg.tables {
+        let count: u64 = admin_rows(c, table.name).len()
+        items.push(el("li", [], [
+            el_text("a", [("href", "${cfg.base}/${table.name}")], table.name),
+            html_text(" (${count} rows)"),
+        ]))
+    }
+    admin_shell("Admin", fragment([
+        el_text("h1", [], "Admin"),
+        el("ul", [], items),
+        when(cfg.tables.is_empty(), el_text("p", [], "No models registered.")),
+    ]))
 }
 
 priv fn admin_list(c: Context) -> Response {
+    match admin_guard(c) {
+        .Some(blocked) => return blocked,
+        .None => (),
+    }
     let cfg = admin_config(c)
-    let rows = admin_rows(c, cfg.table.name)
+    let table = match admin_table(c) {
+        .Some(found) => found,
+        .None => return admin_404(),
+    }
+    let base: str = admin_model_base(cfg.clone(), c)
+    let query: str = c.query("q") ?? ""
+    let per_page: u64 = query_u64(c, "per_page", cfg.page_size)
+    let matched: Vec<Row> = []
+    for row in admin_rows(c, table.name) {
+        if row_matches(row.clone(), table.clone(), query) { matched.push(row.clone()) }
+    }
+    let total: u64 = matched.len()
+    let pages: u64 = if total == 0 { 1 } else { (total + per_page - 1) / per_page }
+    let page: u64 = query_u64(c, "page", 1)
+    let page: u64 = if page > pages { pages } else { page }
+    let start: u64 = (page - 1) * per_page
     let head_cells: Vec<Html> = []
-    for col in cfg.table.columns {
+    for col in table.columns {
         head_cells.push(el_text("th", [], col.name))
     }
     head_cells.push(el_text("th", [], ""))
     let body_rows: Vec<Html> = []
-    for row in rows {
+    let i: u64 = start
+    while i < total && i < start + per_page {
+        let row = matched[i].clone()
         let cells: Vec<Html> = []
-        for col in cfg.table.columns {
-            cells.push(el_text("td", [], cell_text(row, col)))
+        for col in table.columns {
+            cells.push(el_text("td", [], cell_text(row.clone(), col.clone())))
         }
         let id: i64 = row.int("id")
         cells.push(el("td", [], [
-            el_text("a", [("href", "${cfg.base}/${id}")], "view"),
+            el_text("a", [("href", "${base}/${id}")], "view"),
             html_text(" "),
-            el_text("a", [("href", "${cfg.base}/${id}/edit")], "edit"),
+            el_text("a", [("href", "${base}/${id}/edit")], "edit"),
         ]))
         body_rows.push(el("tr", [], cells))
+        i += 1
     }
-    admin_shell("${cfg.table.name} admin", fragment([
-        el_text("h1", [], cfg.table.name),
-        el("p", [], [el_text("a", [("href", "${cfg.base}/new")], "New ${cfg.table.name}")]),
+    let nav: Vec<Html> = []
+    if page > 1 {
+        nav.push(el_text("a", [("href", "${base}?page=${page - 1}&per_page=${per_page}&q=${query}")], "Previous"))
+        nav.push(html_text(" "))
+    }
+    nav.push(html_text("Page ${page} of ${pages} (${total} rows)"))
+    if page < pages {
+        nav.push(html_text(" "))
+        nav.push(el_text("a", [("href", "${base}?page=${page + 1}&per_page=${per_page}&q=${query}")], "Next"))
+    }
+    admin_shell("${table.name} admin", fragment([
+        el_text("h1", [], table.name),
+        el("p", [], [el_text("a", [("href", "${base}/new")], "New ${table.name}")]),
+        el("form", [("method", "get"), ("action", base.clone())], [
+            el("input", [("type", "search"), ("name", "q"), ("value", query.clone()), ("placeholder", "Search")], []),
+            el_text("button", [("type", "submit")], "Search"),
+        ]),
         el("table", [], [
             el("thead", [], [el("tr", [], head_cells)]),
             el("tbody", [], body_rows),
         ]),
-        when(rows.is_empty(), el_text("p", [], "No rows yet.")),
+        when(total == 0, el_text("p", [], "No rows yet.")),
+        el("p", [], nav),
     ]))
 }
 
-priv fn admin_form(cfg: AdminConfig, action: str, row: Option<Row>, submit: str) -> Html {
+// values: submitted form values to re-fill (validation re-render);
+// row: existing row on edit. errors shown per field.
+priv fn admin_form(table: Table, action: str, row: Option<Row>, values: Vec<(str, str)>, errors: Vec<(str, str)>, submit: str) -> Html {
     let fields: Vec<Html> = []
-    for col in cfg.table.columns {
+    for col in table.columns {
         if !editable(col) { continue }
-        let value: str = match row {
-            .Some(r) => cell_text(r.clone(), col.clone()),
-            .None => "".clone(),
+        let value: str = match form_value(values, col.name) {
+            .Some(submitted) => submitted,
+            .None => match row {
+                .Some(r) => cell_text(r.clone(), col.clone()),
+                .None => "".clone(),
+            },
         }
         let input: Html = if col.kind == "boolean" {
             let attrs: Vec<(str, str)> = [("type", "checkbox"), ("name", col.name.clone())]
-            if value == "true" { attrs.push(("checked", "checked")) }
+            if value == "true" || value == "on" { attrs.push(("checked", "checked")) }
             el("input", attrs, [])
         } else {
             let kind: str = if col.kind == "integer" || col.kind == "real" { "number" } else { "text" }
             el("input", [("type", kind), ("name", col.name.clone()), ("value", value)], [])
         }
-        fields.push(el("label", [], [html_text("${col.name} "), input]))
+        let parts: Vec<Html> = [html_text("${col.name} "), input]
+        match field_error(errors, col.name) {
+            .Some(message) => parts.push(el_text("span", [("class", "error")], message)),
+            .None => (),
+        }
+        fields.push(el("label", [], parts))
     }
     fields.push(el_text("button", [("type", "submit")], submit))
     el("form", [("method", "post"), ("action", action.clone())], fields)
 }
 
-priv fn admin_new(c: Context) -> Response {
-    let cfg = admin_config(c)
-    admin_shell("New ${cfg.table.name}", fragment([
-        el_text("h1", [], "New ${cfg.table.name}"),
-        admin_form(cfg.clone(), cfg.base.clone(), .None, "Create"),
-        el("p", [], [el_text("a", [("href", cfg.base.clone())], "Back to list")]),
+priv fn admin_form_page(table: Table, base: str, action: str, row: Option<Row>, values: Vec<(str, str)>, errors: Vec<(str, str)>, title: str, submit: str, status: u64) -> Response {
+    let resp = admin_shell(title, fragment([
+        el_text("h1", [], title.clone()),
+        admin_form(table.clone(), action, row, values, errors, submit),
+        el("p", [], [el_text("a", [("href", base.clone())], "Back to list")]),
     ]))
+    resp.status = status.to_u16()
+    resp
+}
+
+priv fn admin_new_form(c: Context) -> Response {
+    match admin_guard(c) {
+        .Some(blocked) => return blocked,
+        .None => (),
+    }
+    let cfg = admin_config(c)
+    let table = match admin_table(c) {
+        .Some(found) => found,
+        .None => return admin_404(),
+    }
+    let base: str = admin_model_base(cfg.clone(), c)
+    admin_form_page(table.clone(), base.clone(), base.clone(), .None, [], [], "New ${table.name}", "Create", 200)
 }
 
 priv fn admin_detail(c: Context) -> Response {
+    match admin_guard(c) {
+        .Some(blocked) => return blocked,
+        .None => (),
+    }
     let cfg = admin_config(c)
+    let table = match admin_table(c) {
+        .Some(found) => found,
+        .None => return admin_404(),
+    }
+    let base: str = admin_model_base(cfg.clone(), c)
     let id: i64 = std.num.parse_i64(c.param("id") ?? "0") ?? 0
-    match admin_find(c, cfg.table.name, id) {
-        .None => Response.html(404, "<!doctype html><h1>Not found</h1>"),
+    match admin_find(c, table.name, id) {
+        .None => admin_404(),
         .Some(row) => {
             let items: Vec<Html> = []
-            for col in cfg.table.columns {
+            for col in table.columns {
                 items.push(el("tr", [], [
                     el_text("th", [], col.name),
                     el_text("td", [], cell_text(row.clone(), col.clone())),
                 ]))
             }
-            admin_shell("${cfg.table.name} #${id}", fragment([
-                el_text("h1", [], "${cfg.table.name} #${id}"),
+            admin_shell("${table.name} #${id}", fragment([
+                el_text("h1", [], "${table.name} #${id}"),
                 el("table", [], items),
                 el("p", [], [
-                    el_text("a", [("href", "${cfg.base}/${id}/edit")], "Edit"),
+                    el_text("a", [("href", "${base}/${id}/edit")], "Edit"),
                     html_text(" "),
-                    el_text("a", [("href", cfg.base.clone())], "Back to list"),
+                    el_text("a", [("href", base.clone())], "Back to list"),
                 ]),
-                el("form", [("method", "post"), ("action", "${cfg.base}/${id}/delete")], [
+                el("form", [("method", "post"), ("action", "${base}/${id}/delete")], [
                     el_text("button", [("type", "submit")], "Delete"),
                 ]),
             ]))
@@ -249,38 +535,80 @@ priv fn admin_detail(c: Context) -> Response {
 }
 
 priv fn admin_edit(c: Context) -> Response {
+    match admin_guard(c) {
+        .Some(blocked) => return blocked,
+        .None => (),
+    }
     let cfg = admin_config(c)
+    let table = match admin_table(c) {
+        .Some(found) => found,
+        .None => return admin_404(),
+    }
+    let base: str = admin_model_base(cfg.clone(), c)
     let id: i64 = std.num.parse_i64(c.param("id") ?? "0") ?? 0
-    match admin_find(c, cfg.table.name, id) {
-        .None => Response.html(404, "<!doctype html><h1>Not found</h1>"),
-        .Some(row) => admin_shell("Edit ${cfg.table.name} #${id}", fragment([
-            el_text("h1", [], "Edit ${cfg.table.name} #${id}"),
-            admin_form(cfg.clone(), "${cfg.base}/${id}", .Some(row.clone()), "Save"),
-            el("p", [], [el_text("a", [("href", cfg.base.clone())], "Back to list")]),
-        ])),
+    match admin_find(c, table.name, id) {
+        .None => admin_404(),
+        .Some(row) => admin_form_page(table.clone(), base.clone(), "${base}/${id}", .Some(row.clone()), [], [], "Edit ${table.name} #${id}", "Save", 200),
     }
 }
 
-priv fn redirect_list(cfg: AdminConfig) -> Response {
-    Response.text(303, "").with_header("Location", cfg.base.clone())
+priv fn redirect_list(base: str) -> Response {
+    Response.text(303, "").with_header("Location", base.clone())
 }
 
 priv fn admin_create(c: Context) -> Response {
+    match admin_guard(c) {
+        .Some(blocked) => return blocked,
+        .None => (),
+    }
     let cfg = admin_config(c)
-    let _ = admin_insert(c, cfg.table.name, fields_from_form(cfg.table.clone(), form_fields(c)))
-    redirect_list(cfg)
+    let table = match admin_table(c) {
+        .Some(found) => found,
+        .None => return admin_404(),
+    }
+    let base: str = admin_model_base(cfg.clone(), c)
+    let form = form_fields(c)
+    let errors = validate_form(c, table.clone(), form.clone(), 0)
+    if !errors.is_empty() {
+        return admin_form_page(table.clone(), base.clone(), base.clone(), .None, form.clone(), errors, "New ${table.name}", "Create", 422)
+    }
+    let _ = admin_insert(c, table.name, fields_from_form(table.clone(), form))
+    redirect_list(base)
 }
 
 priv fn admin_update(c: Context) -> Response {
+    match admin_guard(c) {
+        .Some(blocked) => return blocked,
+        .None => (),
+    }
     let cfg = admin_config(c)
+    let table = match admin_table(c) {
+        .Some(found) => found,
+        .None => return admin_404(),
+    }
+    let base: str = admin_model_base(cfg.clone(), c)
     let id: i64 = std.num.parse_i64(c.param("id") ?? "0") ?? 0
-    let _ = admin_update_row(c, cfg.table.name, id, fields_from_form(cfg.table.clone(), form_fields(c)))
-    redirect_list(cfg)
+    let form = form_fields(c)
+    let errors = validate_form(c, table.clone(), form.clone(), id)
+    if !errors.is_empty() {
+        return admin_form_page(table.clone(), base.clone(), "${base}/${id}", .None, form.clone(), errors, "Edit ${table.name} #${id}", "Save", 422)
+    }
+    let _ = admin_update_row(c, table.name, id, fields_from_form(table.clone(), form))
+    redirect_list(base)
 }
 
 priv fn admin_delete(c: Context) -> Response {
+    match admin_guard(c) {
+        .Some(blocked) => return blocked,
+        .None => (),
+    }
     let cfg = admin_config(c)
+    let table = match admin_table(c) {
+        .Some(found) => found,
+        .None => return admin_404(),
+    }
+    let base: str = admin_model_base(cfg.clone(), c)
     let id: i64 = std.num.parse_i64(c.param("id") ?? "0") ?? 0
-    let _ = admin_delete_row(c, cfg.table.name, id)
-    redirect_list(cfg)
+    let _ = admin_delete_row(c, table.name, id)
+    redirect_list(base)
 }

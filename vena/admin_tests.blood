@@ -88,3 +88,130 @@ test "admin_app_db uses parent store" {
     app.close()
     std.sync.Shared.release_mutex(move db)
 }
+
+priv fn users_table() -> Table {
+    let t = Table.new("users")
+    t.id()
+    t.unique_text("email")
+    t.text("name")
+    move t
+}
+
+priv fn deny_guard(ctx: Context) -> Option<Response> {
+    .Some(Response.text(401, "login required"))
+}
+
+priv fn header_guard(ctx: Context) -> Option<Response> {
+    if ctx.header("x-admin") == .Some("yes") { .None } else { .Some(Response.text(401, "login required")) }
+}
+
+test "multi-model admin index, models, unknown model" {
+    let db = db_open()
+    let _ = db_insert(db, "notes", [("title", .Text("n1")), ("done", .Bool(false)), ("priority", .Int(1))])
+    let _ = db_insert(db, "users", [("email", .Text("a@x.io")), ("name", .Text("Ada"))])
+    let app = App.new()
+    let admin = admin_multi_app([notes_table(), users_table()], db.share())
+    app.mount("/admin", admin)
+    admin.close()
+    let index = app.handle(Request.new(.Get, "/admin"))
+    assert index.status == 200
+    assert index.body.contains("href=\"/admin/notes\"")
+    assert index.body.contains("href=\"/admin/users\"")
+    assert index.body.contains("(1 rows)")
+    let notes = app.handle(Request.new(.Get, "/admin/notes"))
+    assert notes.body.contains("n1")
+    assert notes.body.contains("href=\"/admin/notes/new\"")
+    assert notes.body.contains("href=\"/admin/notes/1/edit\"")
+    let users = app.handle(Request.new(.Get, "/admin/users"))
+    assert users.body.contains("a@x.io")
+    let created = post_form(app, "/admin/users", "email=b@x.io&name=Bob")
+    assert created.status == 303
+    assert db_count(db, "users") == 2
+    let detail = app.handle(Request.new(.Get, "/admin/users/2"))
+    assert detail.body.contains("Bob")
+    assert app.handle(Request.new(.Get, "/admin/ghosts")).status == 404
+    app.close()
+    std.sync.Shared.release_mutex(move db)
+}
+
+test "admin guard hook blocks and allows" {
+    let db = db_open()
+    let app = App.new()
+    let builder = admin_new([notes_table(), users_table()])
+    builder.guard(header_guard)
+    let admin = builder.app(db.share())
+    app.mount("/admin", admin)
+    admin.close()
+    assert app.handle(Request.new(.Get, "/admin")).status == 401
+    assert app.handle(Request.new(.Get, "/admin/notes")).status == 401
+    assert post_form(app, "/admin/notes", "title=x&priority=1").status == 401
+    assert db_count(db, "notes") == 0
+    let req = Request.new(.Get, "/admin/notes")
+    req.headers = [("x-admin", "yes")]
+    assert app.handle(move req).status == 200
+    app.close()
+    std.sync.Shared.release_mutex(move db)
+}
+
+test "admin pagination and search" {
+    let db = db_open()
+    let i: u64 = 1
+    while i <= 7 {
+        let _ = db_insert(db, "notes", [("title", .Text("note ${i}")), ("done", .Bool(false)), ("priority", .Int(i.to_i64()))])
+        i += 1
+    }
+    let _ = db_insert(db, "notes", [("title", .Text("Special NEEDLE")), ("done", .Bool(true)), ("priority", .Int(9))])
+    let app = App.new()
+    let builder = admin_new([notes_table()])
+    builder.page_size(3)
+    let admin = builder.app(db.share())
+    app.mount("/admin", admin)
+    admin.close()
+    let page1 = app.handle(Request.new(.Get, "/admin/notes"))
+    assert page1.body.contains("note 1")
+    assert page1.body.contains("note 3")
+    assert !page1.body.contains("note 4")
+    assert page1.body.contains("Page 1 of 3 (8 rows)")
+    assert page1.body.contains("page=2")
+    let page3 = app.handle(Request.new(.Get, "/admin/notes?page=3"))
+    assert page3.body.contains("Special NEEDLE")
+    assert page3.body.contains("Page 3 of 3")
+    let clamped = app.handle(Request.new(.Get, "/admin/notes?page=99"))
+    assert clamped.body.contains("Page 3 of 3")
+    let found = app.handle(Request.new(.Get, "/admin/notes?q=needle"))
+    assert found.body.contains("Special NEEDLE")
+    assert !found.body.contains("note 1")
+    assert found.body.contains("(1 rows)")
+    let none = app.handle(Request.new(.Get, "/admin/notes?q=zzz"))
+    assert none.body.contains("No rows yet.")
+    app.close()
+    std.sync.Shared.release_mutex(move db)
+}
+
+test "admin form validation re-renders with errors" {
+    let db = db_open()
+    let _ = db_insert(db, "users", [("email", .Text("a@x.io")), ("name", .Text("Ada"))])
+    let app = App.new()
+    let admin = admin_multi_app([notes_table(), users_table()], db.share())
+    app.mount("/admin", admin)
+    admin.close()
+    // Required + numeric errors, nothing written, values re-filled.
+    let bad = post_form(app, "/admin/notes", "title=&priority=abc")
+    assert bad.status == 422
+    assert bad.body.contains("title is required")
+    assert bad.body.contains("priority must be a whole number")
+    assert bad.body.contains("value=\"abc\"")
+    assert db_count(db, "notes") == 0
+    // Unique collision on create.
+    let dup = post_form(app, "/admin/users", "email=a@x.io&name=Copy")
+    assert dup.status == 422
+    assert dup.body.contains("email is already taken")
+    assert db_count(db, "users") == 1
+    // Updating a row keeping its own unique value is fine.
+    let same = post_form(app, "/admin/users/1", "email=a@x.io&name=Ada2")
+    assert same.status == 303
+    let row = db_find(db, "users", 1) ?? Row { fields: [] }
+    assert row.text("name") == "Ada2"
+    app.close()
+    std.sync.Shared.release_mutex(move db)
+}

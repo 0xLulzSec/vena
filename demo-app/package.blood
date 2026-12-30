@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     deps: [
-        Dep { name: "vena", source: .Path { path: "../vena" }, caps: [.Clock] }
+        Dep { name: "vena", source: .Path { path: "../vena" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
         Dep { name: "vena_http", source: .Path { path: "../vena-http" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true }
     ]
 }

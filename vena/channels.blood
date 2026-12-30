@@ -29,6 +29,14 @@ pub struct Subscriber {
 pub struct ChannelStore {
     next_id: u64 = 1,
     subs: Vec<Subscriber> = [],
+    // Cluster fan-out (see cluster.blood): empty node_id = single node.
+    node_id: str = "",
+    cluster_seq: u64 = 0,
+    cluster_seen: Vec<str> = [],
+    cluster_outbox: Vec<str> = [],
+    // (node, topic, who) presence announced by peer nodes.
+    remote_presence: Vec<(str, str, str)> = [],
+    presence_topics: Vec<str> = [],
 }
 
 pub fn channels_open() -> std.sync.Shared<std.sync.Mutex<ChannelStore>> {
@@ -60,6 +68,15 @@ priv fn presence_users(store: ChannelStore, topic: str) -> Vec<str> {
             }
         }
     }
+    for remote in store.remote_presence {
+        if remote.1 == topic {
+            let seen: bool = false
+            for user in users {
+                if user == remote.2 { seen = true }
+            }
+            if !seen { users.push(remote.2.clone()) }
+        }
+    }
     users
 }
 
@@ -83,6 +100,34 @@ priv fn deliver(mut store: ChannelStore, topic: str, message: str) -> u64 {
 priv fn broadcast_presence(mut store: ChannelStore, topic: str) {
     let users: Vec<str> = presence_users(store, topic)
     let _sent: u64 = deliver(mut store, topic, presence_envelope(topic, users))
+}
+
+// Queue a presence snapshot frame for peer nodes (cluster.blood).
+priv fn cluster_queue_presence(mut store: ChannelStore, topic: str) {
+    if store.node_id.is_empty() { return }
+    let known: bool = false
+    for existing in store.presence_topics {
+        if existing == topic { known = true }
+    }
+    if !known { store.presence_topics.push(topic.clone()) }
+    let local: Vec<str> = []
+    for sub in store.subs {
+        for pair in sub.presence {
+            if pair.0 == topic {
+                let seen: bool = false
+                for user in local {
+                    if user == pair.1 { seen = true }
+                }
+                if !seen { local.push(pair.1.clone()) }
+            }
+        }
+    }
+    store.cluster_seq += 1
+    let id: str = "${store.node_id}:${store.cluster_seq}"
+    store.cluster_seen.push(id.clone())
+    let parts: Vec<str> = []
+    for user in local { parts.push(std.json.encode<str>(user)) }
+    store.cluster_outbox.push("{\"kind\":\"presence\",\"id\":${std.json.encode<str>(id)},\"node\":${std.json.encode<str>(store.node_id)},\"topic\":${std.json.encode<str>(topic)},\"data\":\"\",\"users\":[${std.text.join(parts, ",")}]}")
 }
 
 // Register one connection. Returns its subscriber id (0 is never used).
@@ -132,6 +177,7 @@ pub fn channels_leave(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, i
             i += 1
         }
         broadcast_presence(mut store, topic)
+        cluster_queue_presence(mut store, topic)
     })
 }
 
@@ -156,6 +202,7 @@ pub fn channels_track(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, i
             i += 1
         }
         broadcast_presence(mut store, topic)
+        cluster_queue_presence(mut store, topic)
     })
 }
 
@@ -166,7 +213,14 @@ pub fn channels_presence(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>
 // Publish to every subscriber of a topic. Returns how many inboxes got it.
 pub fn channels_publish(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, topic: str, message: str) -> u64 {
     std.sync.Shared.with_mutex(channels, { mut store =>
-        deliver(mut store, topic, envelope("broadcast", topic, message))
+        let delivered: u64 = deliver(mut store, topic, envelope("broadcast", topic, message))
+        if !store.node_id.is_empty() {
+            store.cluster_seq += 1
+            let id: str = "${store.node_id}:${store.cluster_seq}"
+            store.cluster_seen.push(id.clone())
+            store.cluster_outbox.push("{\"kind\":\"pub\",\"id\":${std.json.encode<str>(id)},\"node\":${std.json.encode<str>(store.node_id)},\"topic\":${std.json.encode<str>(topic)},\"data\":${std.json.encode<str>(message)},\"users\":[]}")
+        }
+        delivered
     })
 }
 
@@ -207,6 +261,7 @@ pub fn channels_unsubscribe(channels: std.sync.Shared<std.sync.Mutex<ChannelStor
         store.subs = kept
         for topic in gone_topics {
             broadcast_presence(mut store, topic)
+            cluster_queue_presence(mut store, topic)
         }
     })
 }
@@ -283,10 +338,208 @@ pub fn App.live_event(app: App, move request: Request, event: str) -> bool {
     handled
 }
 
+// --- LiveView per-node diff ---
+//
+// Rendered HTML may mark dynamic regions with id attributes:
+//   <div id="count">3</div><ul id="notes">...</ul>
+// live_patch then sends only the nodes whose inner HTML changed:
+//   {"type":"patch","patches":[{"id":"count","html":"4"}]}
+// The client replaces each node's innerHTML, leaving the rest of the
+// DOM (focus, scroll, input state outside changed nodes) untouched.
+// When either render has no id nodes, or the id sets differ (nodes
+// added/removed), it falls back to the whole-mount patch:
+//   {"type":"patch","id":"vena-live","html":"..."}
+// Ids must be unique per render; nested id nodes are supported (the
+// outer node's inner HTML includes the inner one, so a change inside
+// patches both — still correct, just less minimal).
+
+priv fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() { return .None }
+    let rest: str = text[from..text.len()].clone()
+    let at = try { rest.find(needle)? } catch { _ => return .None }
+    .Some(from + at)
+}
+
+// (id, inner_html) for every element carrying id="..." (or id='...').
+priv fn live_nodes(html: str) -> Vec<(str, str)> {
+    let nodes: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < html.len() {
+        let lt = match find_from(html, "<", i) {
+            .Some(at) => at,
+            .None => return nodes,
+        }
+        // Tag name: letters/digits/- right after '<' (skip </, <!, <?).
+        let j: u64 = lt + 1
+        let name: str = ""
+        while j < html.len() && html[j..j + 1] != " " && html[j..j + 1] != ">" && html[j..j + 1] != "/" && html[j..j + 1] != "\t" && html[j..j + 1] != "\n" {
+            name = "${name}${html[j..j + 1]}"
+            j += 1
+        }
+        let gt = match find_from(html, ">", lt) {
+            .Some(at) => at,
+            .None => return nodes,
+        }
+        if name.is_empty() || html[gt - 1..gt] == "/" {
+            i = gt + 1
+            continue
+        }
+        let attrs: str = html[lt..gt].clone()
+        let id: Option<str> = live_attr_id(attrs)
+        match id {
+            .None => { i = gt + 1 }
+            .Some(node_id) => {
+                // Inner HTML runs to the matching close tag, counting
+                // nested elements with the same tag name.
+                let open: str = "<${name}"
+                let close: str = "</${name}>"
+                let depth: u64 = 1
+                let k: u64 = gt + 1
+                let inner_end: u64 = html.len()
+                while k < html.len() && depth > 0 {
+                    let next_open = find_from(html, open, k)
+                    let next_close = find_from(html, close, k)
+                    match next_close {
+                        .None => { k = html.len() }
+                        .Some(close_at) => {
+                            match next_open {
+                                .Some(open_at) => {
+                                    if open_at < close_at {
+                                        // Only count real opens (<name + space/>).
+                                        let after: str = html[open_at + open.len()..open_at + open.len() + 1].clone()
+                                        if after == " " || after == ">" || after == "\t" || after == "\n" {
+                                            depth += 1
+                                        }
+                                        k = open_at + open.len()
+                                    } else {
+                                        depth -= 1
+                                        if depth == 0 { inner_end = close_at }
+                                        k = close_at + close.len()
+                                    }
+                                }
+                                .None => {
+                                    depth -= 1
+                                    if depth == 0 { inner_end = close_at }
+                                    k = close_at + close.len()
+                                }
+                            }
+                        }
+                    }
+                }
+                nodes.push((node_id, html[gt + 1..inner_end].clone()))
+                // Continue inside this node so nested id nodes are found.
+                i = gt + 1
+            }
+        }
+    }
+    nodes
+}
+
+priv fn live_attr_id(attrs: str) -> Option<str> {
+    for quote in ["\"", "'"] {
+        let marker: str = " id=${quote}"
+        match find_from(attrs, marker, 0) {
+            .Some(at) => {
+                let start: u64 = at + marker.len()
+                match find_from(attrs, quote, start) {
+                    .Some(end) => return .Some(attrs[start..end].clone()),
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn live_node_html(nodes: Vec<(str, str)>, id: str) -> Option<str> {
+    for node in nodes {
+        if node.0 == id { return .Some(node.1.clone()) }
+    }
+    .None
+}
+
 // The patch frame for a changed render; .None when nothing changed.
+// Per-node when both renders carry the same id set, else whole-mount.
 pub fn live_patch(old_html: str, new_html: str) -> Option<str> {
     if old_html == new_html { return .None }
+    let old_nodes = live_nodes(old_html)
+    let new_nodes = live_nodes(new_html)
+    if !old_nodes.is_empty() && old_nodes.len() == new_nodes.len() {
+        let same_ids: bool = true
+        for node in new_nodes {
+            if live_node_html(old_nodes.clone(), node.0) is .None { same_ids = false }
+        }
+        if same_ids {
+            let patches: Vec<str> = []
+            for node in new_nodes {
+                let before: str = live_node_html(old_nodes.clone(), node.0) ?? ""
+                if before != node.1 {
+                    patches.push("{\"id\":${std.json.encode<str>(node.0)},\"html\":${std.json.encode<str>(node.1)}}")
+                }
+            }
+            if patches.is_empty() {
+                // Change was outside every id node: whole-mount patch.
+                return .Some("{\"type\":\"patch\",\"id\":\"vena-live\",\"html\":${std.json.encode<str>(new_html)}}")
+            }
+            let joined: str = ""
+            let i: u64 = 0
+            while i < patches.len() {
+                if i > 0 { joined = "${joined}," }
+                joined = "${joined}${patches[i]}"
+                i += 1
+            }
+            return .Some("{\"type\":\"patch\",\"patches\":[${joined}]}")
+        }
+    }
     .Some("{\"type\":\"patch\",\"id\":\"vena-live\",\"html\":${std.json.encode<str>(new_html)}}")
+}
+
+// --- LiveView event helpers ---
+//
+// Events arrive as "name:value". Clicks send data-vena-value; inputs
+// (data-vena-input="search") send the field value; forms
+// (data-vena-submit="save") send a JSON object of named fields.
+
+pub fn live_event_name(event: str) -> str {
+    match find_from(event, ":", 0) {
+        .Some(at) => event[0..at].clone(),
+        .None => event.clone(),
+    }
+}
+
+pub fn live_event_value(event: str) -> str {
+    match find_from(event, ":", 0) {
+        .Some(at) => event[at + 1..event.len()].clone(),
+        .None => "".clone(),
+    }
+}
+
+// One field from a form-submit event's JSON object value.
+pub fn live_form_field(event: str, field: str) -> Option<str> {
+    let body: str = live_event_value(event)
+    let marker: str = "\"${field}\":\""
+    let start = match find_from(body, marker, 0) {
+        .Some(at) => at + marker.len(),
+        .None => return .None,
+    }
+    let out: str = ""
+    let i: u64 = start
+    while i < body.len() {
+        let ch: str = body[i..i + 1].clone()
+        if ch == "\"" { return .Some(out) }
+        if ch == "\\" && i + 1 < body.len() {
+            let esc: str = body[i + 1..i + 2].clone()
+            out = "${out}${match esc {
+                "n" => "\n", "t" => "\t", "r" => "\r", _ => esc.clone(),
+            }}"
+            i += 2
+        } else {
+            out = "${out}${ch}"
+            i += 1
+        }
+    }
+    .Some(out)
 }
 
 // Full HTML page for a live route: mount point + inline client that
@@ -297,8 +550,7 @@ pub fn live_page_html(path: str, inner: str) -> str {
 }
 
 pub fn live_client_js() -> str {
-    "(()=>{const el=document.getElementById('vena-live');if(!el)return;const path=el.dataset.livePath;const proto=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(proto+'://'+location.host+'/__vena/live?path='+encodeURIComponent(path));ws.onmessage=(e)=>{try{const m=JSON.parse(e.data);if(m.type==='patch'){const t=document.getElementById(m.id);if(t)t.innerHTML=m.html;}}catch(_){}};document.addEventListener('click',(e)=>{const b=e.target.closest('[data-vena-event]');if(b&&ws.readyState===1)ws.send('event:'+b.dataset.venaEvent+':'+(b.dataset.venaValue||''));});window.venaLive={send:(name,value)=>ws.send('event:'+name+':'+(value||'')),socket:ws};})();"
-
+    "(()=>{const el=document.getElementById('vena-live');if(!el)return;const path=el.dataset.livePath;const proto=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(proto+'://'+location.host+'/__vena/live?path='+encodeURIComponent(path));const send=(n,v)=>{if(ws.readyState===1)ws.send('event:'+n+':'+(v||''));};ws.onmessage=(e)=>{try{const m=JSON.parse(e.data);if(m.type!=='patch')return;if(m.patches){for(const p of m.patches){const t=document.getElementById(p.id);if(t)t.innerHTML=p.html;}}else{const t=document.getElementById(m.id);if(t)t.innerHTML=m.html;}}catch(_){}};document.addEventListener('click',(e)=>{const b=e.target.closest('[data-vena-event]');if(b)send(b.dataset.venaEvent,b.dataset.venaValue||'');});document.addEventListener('submit',(e)=>{const f=e.target.closest('[data-vena-submit]');if(!f)return;e.preventDefault();const data={};for(const[k,v]of new FormData(f))data[k]=String(v);send(f.dataset.venaSubmit,JSON.stringify(data));});const timers=new WeakMap();document.addEventListener('input',(e)=>{const f=e.target.closest('[data-vena-input]');if(!f)return;const wait=parseInt(f.dataset.venaDebounce||'0',10);clearTimeout(timers.get(f));timers.set(f,setTimeout(()=>send(f.dataset.venaInput,f.value),wait));});window.venaLive={send,socket:ws};})();"
 }
 
 // --- Adapter-facing session API (one subscriber per WS connection) ---

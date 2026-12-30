@@ -106,3 +106,44 @@ test "liveview render, event, patch, page" {
     assert (try { resp.body.find("/__vena/live")? } catch { _ => 9999 }) < resp.body.len()
     app.close()
 }
+
+test "liveview per-node diff patches only changed nodes" {
+    let old_html: str = "<div id=\"count\">1</div><ul id=\"notes\"><li>a</li></ul>"
+    let new_html: str = "<div id=\"count\">2</div><ul id=\"notes\"><li>a</li></ul>"
+    let patch: str = live_patch(old_html, new_html) ?? ""
+    assert patch == "{\"type\":\"patch\",\"patches\":[{\"id\":\"count\",\"html\":\"2\"}]}"
+    // Both nodes change: both patches, in document order.
+    let both: str = live_patch(old_html, "<div id=\"count\">2</div><ul id=\"notes\"><li>b</li></ul>") ?? ""
+    assert both.contains("\"id\":\"count\"")
+    assert both.contains("\"id\":\"notes\",\"html\":\"<li>b</li>\"")
+    // Nested id nodes are found; same-tag nesting counted.
+    let nested_old: str = "<div id=\"outer\"><div><span id=\"inner\">x</span></div></div>"
+    let nested_new: str = "<div id=\"outer\"><div><span id=\"inner\">y</span></div></div>"
+    let nested: str = live_patch(nested_old, nested_new) ?? ""
+    assert nested.contains("\"id\":\"inner\",\"html\":\"y\"")
+    // Id set changes -> whole-mount fallback.
+    let grown: str = live_patch(old_html, "<div id=\"count\">1</div>") ?? ""
+    assert grown.contains("\"id\":\"vena-live\"")
+    // Change outside id nodes -> whole-mount fallback.
+    let outside: str = live_patch("<p>hi</p><div id=\"c\">1</div>", "<p>yo</p><div id=\"c\">1</div>") ?? ""
+    assert outside.contains("\"id\":\"vena-live\"")
+    // No ids at all -> original whole-mount behavior.
+    let plain: str = live_patch("<p>1</p>", "<p>2</p>") ?? ""
+    assert plain == "{\"type\":\"patch\",\"id\":\"vena-live\",\"html\":\"<p>2</p>\"}"
+}
+
+test "liveview form and input event helpers" {
+    assert live_event_name("search:hello world") == "search"
+    assert live_event_value("search:hello:world") == "hello:world"
+    assert live_event_name("inc") == "inc"
+    assert live_event_value("inc") == ""
+    let submit: str = "save:{\"title\":\"hi \\\"there\\\"\",\"done\":\"on\"}"
+    assert live_form_field(submit, "title") == .Some("hi \"there\"")
+    assert live_form_field(submit, "done") == .Some("on")
+    assert live_form_field(submit, "missing") is .None
+    // Inline client carries form/input bindings and per-node apply.
+    let js: str = live_client_js()
+    assert js.contains("data-vena-submit")
+    assert js.contains("data-vena-input")
+    assert js.contains("m.patches")
+}

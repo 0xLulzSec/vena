@@ -1,0 +1,178 @@
+namespace vena
+
+// Cluster fan-out for channels: nodes exchange newline-delimited JSON
+// frames over a plain TCP peer link. Every publish/track/leave on a
+// cluster-enabled store queues a frame in its outbox; a sync exchanges
+// outboxes + presence snapshots with one peer. Frames carry
+// "<node>:<seq>" ids and each store remembers seen ids, so a frame
+// echoed around a ring (or re-sent after a reconnect) is applied once.
+//
+//   cluster_enable(channels, "node-a")
+//   // periodically, or after publish:
+//   cluster_peer_sync(channels, "127.0.0.1", 9100)   // client side
+//   cluster_peer_serve_once(channels, 9100)          // accept one peer
+//
+// Presence is merged: channels_presence() returns local + peer users,
+// and subscribers get a fresh presence envelope when a peer snapshot
+// changes the merged list. This is a simple full-mesh gossip link, not
+// consensus: no auth/TLS on the peer port (keep it on a private
+// network), no ordering guarantee across nodes, seen-id memory is
+// bounded (oldest ids fall off, so very old replays can re-apply).
+
+@derive(std.Json)
+pub struct ClusterFrame {
+    kind: str,
+    id: str,
+    node: str,
+    topic: str,
+    data: str,
+    users: Vec<str>,
+}
+
+pub fn cluster_enable(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, node_id: str) {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        store.node_id = node_id.clone()
+    })
+}
+
+pub fn cluster_node_id(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) -> str {
+    std.sync.Shared.with_mutex(channels, { mut store => store.node_id.clone() })
+}
+
+// Frames waiting to go to peers (drains the outbox).
+pub fn cluster_drain_outbox(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let frames: Vec<str> = store.cluster_outbox.clone()
+        store.cluster_outbox = []
+        frames
+    })
+}
+
+priv fn cluster_remember(mut store: ChannelStore, id: str) -> bool {
+    for seen in store.cluster_seen {
+        if seen == id { return false }
+    }
+    store.cluster_seen.push(id.clone())
+    if store.cluster_seen.len() > 4096 {
+        store.cluster_seen = store.cluster_seen.slice(store.cluster_seen.len() - 4096, store.cluster_seen.len())
+    }
+    true
+}
+
+// Apply one frame from a peer. Returns true when it was new (false =
+// duplicate/invalid, dropped). Broadcasts deliver locally but are NOT
+// re-queued to the outbox — dedup ids make ring topologies safe when
+// the app forwards frames itself via cluster_drain_outbox on the
+// receiving node only for locally-originated events.
+pub fn cluster_receive(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, frame_text: str) -> bool {
+    let frame = try { std.json.decode<ClusterFrame>(frame_text)? } catch { _ => return false }
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        if frame.node == store.node_id && !store.node_id.is_empty() {
+            return false
+        }
+        if !cluster_remember(mut store, frame.id) {
+            return false
+        }
+        if frame.kind == "pub" {
+            let _sent: u64 = deliver(mut store, frame.topic, envelope("broadcast", frame.topic, frame.data))
+            return true
+        }
+        if frame.kind == "presence" {
+            let kept: Vec<(str, str, str)> = []
+            for remote in store.remote_presence {
+                if !(remote.0 == frame.node && remote.1 == frame.topic) {
+                    kept.push((remote.0.clone(), remote.1.clone(), remote.2.clone()))
+                }
+            }
+            for user in frame.users {
+                kept.push((frame.node.clone(), frame.topic.clone(), user.clone()))
+            }
+            store.remote_presence = kept
+            broadcast_presence(mut store, frame.topic)
+            return true
+        }
+        false
+    })
+}
+
+// Presence snapshot frames for every topic this node tracks locally.
+pub fn cluster_presence_frames(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(channels, { mut store =>
+        let topics: Vec<str> = store.presence_topics.clone()
+        for topic in topics {
+            cluster_queue_presence(mut store, topic)
+        }
+        let frames: Vec<str> = store.cluster_outbox.clone()
+        store.cluster_outbox = []
+        frames
+    })
+}
+
+priv fn cluster_parse_ipv4(host: str) -> u32 {
+    if host == "localhost" { return 2130706433 }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4 { return 2130706433 }
+    let out: u64 = 0
+    for part in parts {
+        let n: u64 = try { std.num.parse_u64(part)? } catch { _ => 0 }
+        out = (out << 8) | (n & 255)
+    }
+    out.to_u32()
+}
+
+priv fn cluster_send_frames(fd: std.os.Fd, frames: Vec<str>) -> bool needs { std.os.Libc } {
+    for frame in frames {
+        let _ = try { std.os.write_all(fd, std.bytes.of_str("${frame}\n"))? } catch { _ => return false }
+    }
+    let _ = try { std.os.write_all(fd, std.bytes.of_str("end\n"))? } catch { _ => return false }
+    true
+}
+
+// Read frames until the peer's "end" line (or EOF); apply each.
+// Returns how many frames were new.
+priv fn cluster_read_frames(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, fd: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let applied: u64 = 0
+    let buffer: str = ""
+    while buffer.len() < 16777216 {
+        let nl = try { buffer.find("\n")? } catch { _ => buffer.len() }
+        if nl < buffer.len() {
+            let line: str = buffer[0..nl].clone()
+            buffer = buffer[nl + 1..buffer.len()].clone()
+            if line == "end" { return applied }
+            if !line.is_empty() && cluster_receive(channels, line) {
+                applied += 1
+            }
+            continue
+        }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
+        if n == 0 { return applied }
+        buffer.push(chunk.to_str() ?? "")
+    }
+    applied
+}
+
+// Client side of one peer sync: connect, send outbox + presence,
+// then read and apply the peer's frames. Returns frames applied,
+// or .None when the peer is unreachable.
+pub fn cluster_peer_sync(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, host: str, port: u64) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
+    let fd = try { std.os.tcp_connect(cluster_parse_ipv4(host), port.to_u16(), .None)? } catch { _ => return .None }
+    defer std.os.close_quiet(move fd)
+    let frames: Vec<str> = cluster_presence_frames(channels)
+    if !cluster_send_frames(fd, frames) { return .None }
+    .Some(cluster_read_frames(channels, fd))
+}
+
+// Server side: listen on port, accept ONE peer sync, reply with this
+// node's outbox + presence. Run it in a loop (own task) for a
+// long-lived peer link. Returns frames applied, .None on bind error.
+pub fn cluster_peer_serve_once(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, port: u64) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
+    let listener = try { std.os.tcp_listen(0, port.to_u16(), 16)? } catch { _ => return .None }
+    defer std.os.close_quiet(move listener)
+    let conn = try { std.os.accept(listener)? } catch { _ => return .None }
+    defer std.os.close_quiet(move conn)
+    let applied: u64 = cluster_read_frames(channels, conn)
+    let frames: Vec<str> = cluster_presence_frames(channels)
+    let _sent: bool = cluster_send_frames(conn, frames)
+    .Some(applied)
+}

@@ -40,3 +40,57 @@ test "sqlite injection is bound, not executed" {
     std.sync.Shared.release_mutex(move db)
     }
 }
+
+priv fn pool_call(sink: std.sync.Sink<vena.DbRequest>, op: str, id: i64, fields: Vec<(str, vena.DbValue)>) -> vena.DbReply {
+    let reply_channel = std.sync.Channel.new<vena.DbReply>(1)
+    let request = vena.DbRequest { op: op.clone(), table: "notes", id, fields: fields.clone(), column: "", value: .Null, reply: reply_channel.sink() }
+    let shared = std.sync.Sink.share(sink)
+    match shared.send(move request) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => reject(move item),
+        .Err(.Closed { item }) => reject(move item),
+    }
+    std.sync.Sink.release(move shared)
+    let reply: vena.DbReply = try { reply_channel.recv()? } catch { _ => vena.DbReply { id: 0, rows: [], ok: false, count: 0 } }
+    std.sync.Channel.close_drain(move reply_channel, { move _r => () })
+    reply
+}
+
+test "reader pool routes reads and writes" {
+    provide { Sqlite, std.tasks.PoolTasks } {
+        let path: str = "/tmp/vena-pool-test.db"
+        let setup = open(path)
+        assert exec_sql(setup, "drop table if exists notes")
+        assert exec_sql(setup, "create table notes (id integer primary key, title text, done boolean)")
+        close(setup)
+        std.sync.Shared.release_mutex(move setup)
+        assert is_read_op("find") && is_read_op("all") && is_read_op("where") && is_read_op("count")
+        assert !is_read_op("insert") && !is_read_op("update") && !is_read_op("delete")
+        let requests = std.sync.Channel.new<vena.DbRequest>(128)
+        let sink = requests.sink()
+        scope {
+            let pool = fork { run_pool(requests, path, 3) }
+            let a = pool_call(sink, "insert", 0, [("title", .Text("pooled")), ("done", .Bool(false))])
+            assert a.id == 1
+            let b = pool_call(sink, "insert", 0, [("title", .Text("second")), ("done", .Bool(true))])
+            assert b.id == 2
+            let found = pool_call(sink, "find", 1, [])
+            assert found.rows.len() == 1 && found.rows[0].text("title") == "pooled"
+            let all_rows = pool_call(sink, "all", 0, [])
+            assert all_rows.rows.len() == 2
+            let counted = pool_call(sink, "count", 0, [])
+            assert counted.count == 2
+            let updated = pool_call(sink, "update", 1, [("done", .Bool(true))])
+            assert updated.ok
+            let after = pool_call(sink, "find", 1, [])
+            assert after.rows[0].int("done") == 1
+            let deleted = pool_call(sink, "delete", 2, [])
+            assert deleted.ok
+            assert pool_call(sink, "count", 0, []).count == 1
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.close(requests)
+            pool.join_ok()
+        }
+        std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
+    }
+}

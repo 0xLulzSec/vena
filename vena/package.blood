@@ -1,5 +1,7 @@
 Package {
     name: "vena"
     version: "0.2.1"
-    caps: [.Clock]
+    ffi: Ffi {}
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Env, .Process, .Random, .Scheduler, .Stdio]
 }

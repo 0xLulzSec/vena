@@ -18,7 +18,7 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **58/58 green**
+> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **75/75 green**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
 > example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
@@ -1053,6 +1053,26 @@ OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
   `clients/js/island.js` hydrate only island components (lazy via
   IntersectionObserver; WASM modules via `island_wasm`).
 
+## HTTP/2, pools, cluster, images
+
+- **HTTP/2** — `vena-http2` serves the same app over h2c
+  prior-knowledge or HTTPS ALPN `h2` (CA-verified live); HTTP/1.1
+  HTTPS remains `vena-tls`.
+- **Reader pools** — `vena_sqlite.run_pool(requests, path, readers)`
+  and `vena_postgres.run_pool(requests, config, readers)`: reads
+  round-robin to readers, writes to the writer; handlers unchanged.
+  Postgres also gained hostname DNS and `sslmode`
+  disable/prefer/require with CA verification.
+- **Cluster** — `vena.cluster_enable(channels, "node-a")` +
+  peer sync/serve over TCP: broadcast and presence fan out across
+  processes with dedup. **Persistent queue** —
+  `queue_persist_open(path)` event log survives restarts.
+- **Images** — `vena-image` resize/thumbnail/convert/srcset
+  variants (stb, public domain) + `/img?w=&fmt=` route helper.
+- **Admin** is multi-model with guard, pagination, search, and
+  422 validation; **LiveView** diffs per node id and binds forms
+  and debounced inputs.
+
 ## Architecture and design rules
 
 Vena's architecture was shaped by three facts about Blood 0.0.28,
@@ -1129,7 +1149,7 @@ LICENSE               MIT (SQLite amalgamation is public domain)
 ## Testing
 
 ```sh
-blood test              # whole workspace: 58 tests
+blood test              # whole workspace: 75 tests
 blood test vena         # core only
 blood test vena-http    # adapter: parsing, keep-alive rules, static guard
 blood test vena-sqlite  # driver CRUD, migrations, injection safety
@@ -1237,10 +1257,17 @@ HTTPS, codegen v2 (per-method exports, typed params `[id:int]`,
 CSRF, rate limiting), queue delays/retries/dead-letter, template
 components, admin CRUD generator, islands, git-tagged packages.
 
-1. HTTP/2 adapter; reader-pool DB actors; cluster channel fan-out.
-2. Image optimization; multi-model admin with auth/pagination/search.
-3. LiveView per-node diffs + form/input binding; long-lived SSE push.
-4. Persistent queues; Postgres TLS + DNS + pool.
+Done in v0.3.0: HTTP/2 adapter (h2c + TLS ALPN, CA-verified),
+reader pools (SQLite WAL + Postgres), Postgres DNS + sslmode
+TLS + pool, cluster channel fan-out, persistent queues, image
+optimization (`vena-image`), multi-model admin with guard/
+pagination/search/validation, LiveView per-node diffs + form/input
+binding.
+
+1. Long-lived SSE push; streaming HTTP/2 responses.
+2. Cluster heartbeat/TTL presence; queue compaction automation.
+3. WebP/AVIF encode; EXIF orientation; disk variant cache.
+4. Pool health-check/reconnect; IPv6 Postgres.
 
 ## Contributing
 
