@@ -6,7 +6,8 @@ test "landing renders in layout with logo and search" {
     assert resp.status == 200
     assert resp.body.contains("/public/logo-dark.svg")
     assert resp.body.contains("action=\"/search\"")
-    assert resp.body.contains("one native binary")
+    assert resp.body.contains("seo-summary")
+    assert resp.body.contains("id=\"vena-payload\"")
     app.close()
 }
 
@@ -15,7 +16,9 @@ test "topic page renders with sidebar and pager" {
     let resp = app.handle(move vena.Request.new(.Get, "/docs/database"))
     assert resp.status == 200
     assert resp.body.contains("Database, SQLite, Postgres")
-    assert resp.body.contains("SCRAM-SHA-256")
+    assert resp.body.contains("DB actors, reader pools")
+    assert resp.body.contains("id=\"vena-payload\"")
+    assert !resp.body.contains("SCRAM-SHA-256")
     assert resp.body.contains("class=\"active\" href=\"/docs/database\"")
     app.close()
 }
@@ -24,7 +27,7 @@ test "unknown topic is a real 404" {
     let app = build_app()
     let resp = app.handle(move vena.Request.new(.Get, "/docs/nope"))
     assert resp.status == 404
-    assert resp.body.contains("Page not found")
+    assert resp.body.contains("Not found — Vena docs")
     app.close()
 }
 
@@ -88,5 +91,28 @@ test "tools page and api endpoints" {
     let pw_resp = app.handle(move vena.Request.new(.Get, "/api/tools/password?length=24"))
     assert pw_resp.status == 200
     assert pw_resp.body.contains("\"length\":24")
+    app.close()
+}
+
+test "home source encrypted but seo summary plaintext" {
+    let app = build_app()
+    let resp = app.handle(move vena.Request.new(.Get, "/"))
+    assert resp.status == 200
+    // SEO head + summary stay plaintext, same response for everyone.
+    assert resp.body.contains("<title>Vena — full-stack framework in pure Blood</title>")
+    assert resp.body.contains("name=\"description\"")
+    assert resp.body.contains("rel=\"canonical\"")
+    assert resp.body.contains("application/ld+json")
+    assert resp.body.contains("class=\"seo-summary\"")
+    assert resp.body.contains("HTTPS and HTTP/2 in one native binary.")
+    // Main content is ciphertext, not readable HTML.
+    assert resp.body.contains("id=\"vena-payload\"")
+    assert resp.body.contains("/public/decrypt.js")
+    assert !resp.body.contains("hero-logo")
+    assert !resp.body.contains("Dogfooding")
+    // Tools page stays plaintext (interactive).
+    let tools = app.handle(move vena.Request.new(.Get, "/tools"))
+    assert tools.body.contains("Encryption tools")
+    assert !tools.body.contains("id=\"vena-payload\"")
     app.close()
 }

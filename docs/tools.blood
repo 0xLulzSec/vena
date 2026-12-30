@@ -401,3 +401,26 @@ priv fn tools_page(ctx: vena.Context) -> str {
 "#
     "${page_html}${snippets_html()}"
 }
+
+// ---- Encrypted page source (view-source obfuscation, NOT security) ----
+// The docs layout ships the main content AES-256-GCM-encrypted and
+// docs/public/decrypt.js decrypts it in the browser. The key is
+// BLAKE3("vena-docs-source-v1"), a public string whose hash is embedded
+// in decrypt.js, so anyone can decrypt: this only makes view-source
+// show ciphertext. Head metadata, nav, and a plaintext summary stay
+// unencrypted for SEO/no-JS, and every visitor gets the same response
+// (no user-agent cloaking). Payload: base64(nonce[12] || ct || tag[16]).
+pub fn source_encrypt(ctx: vena.Context, plaintext: str) -> Option<str> {
+    let nonce: Vec<u8> = tools_random(ctx, "docs-source-nonce", 12)
+    provide { crypto.Unaudited } {
+        let key_bytes: Vec<u8> = []
+        for b in std.hash.blake3(std.bytes.of_str("vena-docs-source-v1")) { key_bytes.push(b) }
+        let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? } catch { _ => return .None }
+        let n = try { crypto.aes_gcm.Nonce.from_bytes(nonce.clone())? } catch { _ => { k.wipe(); return .None } }
+        let sealed = try { k.seal(n, std.bytes.of_str("vena-docs-source-v1"), std.bytes.of_str(plaintext))? } catch { _ => { k.wipe(); return .None } }
+        k.wipe()
+        let payload: Vec<u8> = nonce.clone()
+        for b in sealed { payload.push(b) }
+        .Some(std.enc.base64_str(payload, .Standard))
+    }
+}
