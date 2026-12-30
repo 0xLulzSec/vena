@@ -1,0 +1,126 @@
+namespace vena
+
+// Template components, React/Svelte/Blade style without a template
+// language: a component is a plain Blood function returning Html.
+// Text and attribute values are escaped by default; raw markup is
+// only possible through the explicitly named html_raw / Html.raw.
+//
+//   fn card(title: str, children: vena.Html) -> vena.Html {
+//       vena.el("section", [("class", "card")], [
+//           vena.el_text("h2", [], title),
+//           children.clone(),               // the default slot
+//       ])
+//   }
+//   fn page(ctx: vena.Context) -> str {
+//       card("Hello <world>", vena.el_text("p", [], "body")).render()
+//   }
+//
+// Named slots are just extra Html parameters (header/footer/...).
+// Conditionals: vena.when(cond, child) / vena.unless.
+// Lists: vena.each(items, render_one) or vena.each_str(names, render).
+
+pub struct Html {
+    raw: str = "",
+}
+
+// Escaped text node — the default for any untrusted string.
+pub fn html_text(text: str) -> Html {
+    Html { raw: esc(text) }
+}
+
+// UNSAFE escape hatch: inserts markup verbatim. Only for HTML you
+// generated yourself (e.g. another component's render output).
+pub fn html_raw(markup: str) -> Html {
+    Html { raw: markup.clone() }
+}
+
+pub fn Html.render(h: Html) -> str {
+    h.raw.clone()
+}
+
+pub fn Html.concat(a: Html, b: Html) -> Html {
+    Html { raw: "${a.raw}${b.raw}" }
+}
+
+pub fn fragment(children: Vec<Html>) -> Html {
+    let out: str = ""
+    for child in children {
+        out.push(child.raw)
+    }
+    Html { raw: out }
+}
+
+priv fn render_attrs(attrs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for pair in attrs {
+        out.push(" ${pair.0}=\"${esc(pair.1)}\"")
+    }
+    out
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col"
+        || tag == "embed" || tag == "hr" || tag == "img" || tag == "input"
+        || tag == "link" || tag == "meta" || tag == "source"
+        || tag == "track" || tag == "wbr"
+}
+
+// Element with component children. Attribute values are escaped;
+// attribute names and the tag name are developer-supplied literals.
+pub fn el(tag: str, attrs: Vec<(str, str)>, children: Vec<Html>) -> Html {
+    let open: str = "<${tag}${render_attrs(attrs)}>"
+    if is_void_tag(tag) {
+        return Html { raw: open }
+    }
+    Html { raw: "${open}${fragment(children).raw}</${tag}>" }
+}
+
+// Element whose only child is escaped text.
+pub fn el_text(tag: str, attrs: Vec<(str, str)>, text: str) -> Html {
+    el(tag, attrs, [html_text(text)])
+}
+
+// Boolean attribute helper: attr_if(cond, "checked", "checked").
+pub fn attr_if(cond: bool, name: str, value: str) -> Vec<(str, str)> {
+    if cond { [(name.clone(), value.clone())] } else { [] }
+}
+
+// Conditional rendering: when(cond, child), unless(cond, child),
+// either(cond, yes, no).
+pub fn when(cond: bool, child: Html) -> Html {
+    if cond { child.clone() } else { Html { raw: "" } }
+}
+
+pub fn unless(cond: bool, child: Html) -> Html {
+    when(!cond, child)
+}
+
+pub fn either(cond: bool, yes: Html, no: Html) -> Html {
+    if cond { yes.clone() } else { no.clone() }
+}
+
+// List rendering. The render fn is a plain function (no capture, the
+// same rule as route handlers); pass data through the item itself.
+pub fn each<T: std.Clone>(items: Vec<T>, render: fn(T) -> Html) -> Html {
+    let out: str = ""
+    for item in items {
+        out.push(render(item.clone()).raw)
+    }
+    Html { raw: out }
+}
+
+pub fn each_str(items: Vec<str>, render: fn(str) -> Html) -> Html {
+    each<str>(items, render)
+}
+
+// Join rendered children with a separator component.
+pub fn join_html(children: Vec<Html>, separator: Html) -> Html {
+    let out: str = ""
+    let i: u64 = 0
+    while i < children.len() {
+        if i > 0 { out.push(separator.raw) }
+        out.push(children[i].raw)
+        i += 1
+    }
+    Html { raw: out }
+}

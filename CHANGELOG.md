@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.2.0 — roadmap batch
+
+- Codegen v2: per-method `route.blood` exports (`get`/`post`/…,
+  other methods 405), typed params (`[id:int]` → generated
+  `Option<i64>` accessor), `vena dev` kills its child on signal.
+- Security pack: session TTL expiry + rotation, CSRF middleware,
+  rate-limit middleware (429 + Retry-After); adapters stamp
+  `ctx.now` per request.
+- Queue delays, exponential-backoff retries, dead-lettering.
+- Template components (escaped by default), admin CRUD generator
+  from schema, islands placeholder + loader (JS/TS today,
+  WASM-ready API).
+- Packages fetchable standalone from the git tag
+  (`blood pkg add github:0xLulzSec/vena@v0.2.0 --path vena`).
+- 58/58 workspace tests green on Blood 0.0.28; demo app verified
+  live (per-method 405, typed-param page).
+
+
 ## v0.1.0 — first public release
 
 Vena is a full-stack web framework in pure Blood: the best ideas of

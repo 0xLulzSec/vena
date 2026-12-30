@@ -1,0 +1,51 @@
+namespace vena
+
+// Islands, Astro style: the page is static/server-rendered HTML and
+// only the interactive islands hydrate in the browser.
+//
+// Honest status: Blood has no WASM compile target upstream yet, so an
+// island today is a JS/TS component registered in clients/js/island.js:
+//
+//   vena.island("counter", "{\"start\": 3}", vena.el_text("button", [], "3"))
+//   // <div data-island="counter" data-props="{&quot;start&quot;: 3}">…</div>
+//
+//   <script type="module" src="/island.js"></script>
+//   VenaIslands.register("counter", (el, props) => { ... })
+//
+// The placeholder API is WASM-ready: vena.island_wasm(name, url, ...)
+// emits data-wasm="<url>"; the loader instantiates the module and
+// hands it to the registered factory (or calls its `hydrate` export
+// when no factory is registered). When Blood gains a WASM target, a
+// Blood component compiles to that module without page changes.
+
+pub fn island(name: str, props_json: str, fallback: Html) -> Html {
+    el("div", [("data-island", name.clone()), ("data-props", props_json.clone())], [fallback.clone()])
+}
+
+// Island that hydrates only when scrolled into view.
+pub fn island_lazy(name: str, props_json: str, fallback: Html) -> Html {
+    el("div", [("data-island", name.clone()), ("data-props", props_json.clone()), ("data-island-lazy", "1")], [fallback.clone()])
+}
+
+// WASM island placeholder (see header: loader instantiates the module
+// today; Blood-compiled modules plug in when upstream supports it).
+pub fn island_wasm(name: str, wasm_url: str, props_json: str, fallback: Html) -> Html {
+    el("div", [("data-island", name.clone()), ("data-props", props_json.clone()), ("data-wasm", wasm_url.clone())], [fallback.clone()])
+}
+
+// Script tag for the standalone loader (clients/js/island.js served
+// as a static asset).
+pub fn island_script(src: str) -> Html {
+    html_raw("<script type=\"module\" src=\"${esc(src)}\"></script>")
+}
+
+// Inline loader, same registry as clients/js/island.js, for pages
+// that do not serve static assets. Register components after it:
+//   <script>VenaIslands.register("counter", (el, p) => {...})</script>
+pub fn island_loader_js() -> str {
+    "window.VenaIslands=window.VenaIslands||(()=>{const r=new Map();async function wasm(u){try{return (await WebAssembly.instantiateStreaming(fetch(u),{})).instance}catch(_){const b=await (await fetch(u)).arrayBuffer();return (await WebAssembly.instantiate(b,{})).instance}}async function one(el){if(el.dataset.hydrated)return;el.dataset.hydrated='1';let p={};try{p=JSON.parse(el.dataset.props||'{}')}catch(_){}const f=r.get(el.dataset.island);if(el.dataset.wasm){const m=await wasm(el.dataset.wasm);if(f)return f(el,p,m);if(m.exports.hydrate)return m.exports.hydrate(el,p);return}if(f)f(el,p)}function hydrate(root){(root||document).querySelectorAll('[data-island]').forEach(el=>{if(el.dataset.islandLazy&&'IntersectionObserver'in window){const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){io.disconnect();one(el)}}));io.observe(el)}else one(el)})}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>hydrate());else hydrate();return{register:(n,f)=>{r.set(n,f);hydrate()},hydrate}})();"
+}
+
+pub fn island_loader() -> Html {
+    html_raw("<script>${island_loader_js()}</script>")
+}

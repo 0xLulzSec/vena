@@ -214,7 +214,7 @@ priv fn serve_stream(app: vena.App, config: TlsConfig, move stream: tls.io.Strea
     }
 }
 
-priv fn dispatch(app: vena.App, config: TlsConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs } {
+priv fn dispatch(app: vena.App, config: TlsConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs, std.sys.Clock } {
     if req.method == .Get || req.method == .Head {
         let path = vena_http.static_path(config.static_dir, config.static_prefix, req.path)
         if path is .Some(file) {
@@ -231,7 +231,7 @@ priv fn dispatch(app: vena.App, config: TlsConfig, move req: vena.Request) -> ve
     if req.method == .Head {
         req.method = .Get
     }
-    app.handle(move req)
+    app.handle_at(move req, vena.unix_now())
 }
 
 priv fn write_response(move stream: tls.io.Stream, resp: vena.Response, keep_alive: bool, head_only: bool) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock, tls.Tls } {

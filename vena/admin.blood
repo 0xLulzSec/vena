@@ -1,0 +1,286 @@
+namespace vena
+
+// Admin generator, Django-admin style: from a vena.Table schema,
+// generate a full CRUD HTML admin (list / detail / create / edit /
+// delete) and mount it anywhere:
+//
+//   let notes = vena.Table.new("notes"); notes.id(); notes.text("title")
+//   let admin = vena.admin_app(notes, db.share())
+//   app.mount("/admin", admin)
+//   admin.close()  // mount borrows; the parent adopted the store
+//   // in-memory store passed explicitly, or:
+//   app.mount("/admin", vena.admin_app_db(notes))
+//   // uses the parent app's store: ctx db (in-memory) if present,
+//   // otherwise the DB actor (SQLite/Postgres) — handlers unchanged.
+//
+// Stored handler fns cannot capture, so the schema travels as data in
+// Context (AdminConfig), the same pattern as db/sessions/channels.
+// App.mount stamps the mount prefix into the config for link building.
+//
+// Forms POST application/x-www-form-urlencoded and redirect (303) to
+// the list. Column kinds map to inputs: boolean -> checkbox,
+// integer/real -> number, everything else -> text. Primary keys and
+// timestamps are shown but not editable. No auth is built in: guard
+// the mount with before-middleware (session check) in your app.
+
+pub struct AdminConfig {
+    table: Table,
+    base: str = "",
+}
+
+pub fn admin_app(table: Table, move store: std.sync.Shared<std.sync.Mutex<MemoryDb>>) -> App {
+    let app = admin_routes(table)
+    app.with_db(move store)
+    move app
+}
+
+pub fn admin_app_db(table: Table) -> App {
+    admin_routes(table)
+}
+
+priv fn admin_routes(table: Table) -> App {
+    let app = App.new()
+    app.admin = .Some(AdminConfig { table: table.clone(), base: "" })
+    app.get("/", admin_list)
+    app.get("/new", admin_new)
+    app.post("/", admin_create)
+    app.get("/{id}", admin_detail)
+    app.get("/{id}/edit", admin_edit)
+    app.post("/{id}", admin_update)
+    app.post("/{id}/delete", admin_delete)
+    move app
+}
+
+// --- data access: in-memory store if present, else DB actor ---
+
+priv fn admin_rows(c: Context, table: str) -> Vec<Row> {
+    if c.db is .Some(_) { c.db_all(table) } else { c.sqlite_all(table) }
+}
+
+priv fn admin_find(c: Context, table: str, id: i64) -> Option<Row> {
+    if c.db is .Some(_) { c.db_find(table, id) } else { c.sqlite_find(table, id) }
+}
+
+priv fn admin_insert(c: Context, table: str, fields: Vec<(str, DbValue)>) -> i64 {
+    if c.db is .Some(_) { c.db_insert(table, fields) } else { c.sqlite_insert(table, fields) }
+}
+
+priv fn admin_update_row(c: Context, table: str, id: i64, fields: Vec<(str, DbValue)>) -> bool {
+    if c.db is .Some(_) { c.db_update(table, id, fields) } else { c.sqlite_update(table, id, fields) }
+}
+
+priv fn admin_delete_row(c: Context, table: str, id: i64) -> bool {
+    if c.db is .Some(_) { c.db_delete(table, id) } else { c.sqlite_delete(table, id) }
+}
+
+// --- form parsing ---
+
+priv fn form_fields(c: Context) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in c.body().split("&") {
+        if pair.is_empty() { continue }
+        let kv = pair.split("=")
+        let key: str = form_decode(kv[0])
+        let value: str = if kv.len() > 1 { form_decode(kv[1]) } else { "".clone() }
+        out.push((key, value))
+    }
+    out
+}
+
+priv fn form_decode(value: str) -> str {
+    let spaced: str = std.text.replace(value, "+", " ")
+    try {
+        let out: str = ""
+        std.url.decode_component(spaced, mut out)?
+        out
+    } catch { _ => spaced.clone() }
+}
+
+priv fn form_value(fields: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in fields {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn editable(col: Column) -> bool {
+    !col.primary && col.name != "created_at" && col.name != "updated_at"
+}
+
+priv fn fields_from_form(table: Table, form: Vec<(str, str)>) -> Vec<(str, DbValue)> {
+    let out: Vec<(str, DbValue)> = []
+    for col in table.columns {
+        if !editable(col) { continue }
+        let raw: str = form_value(form, col.name) ?? ""
+        if col.kind == "boolean" {
+            out.push((col.name.clone(), .Bool(raw == "on" || raw == "true" || raw == "1")))
+        } else if col.kind == "integer" {
+            out.push((col.name.clone(), .Int(std.num.parse_i64(raw) ?? 0)))
+        } else if col.kind == "real" {
+            out.push((col.name.clone(), .Real(std.num.parse_f64(raw) ?? 0.0)))
+        } else if raw.is_empty() && col.nullable {
+            out.push((col.name.clone(), .Null))
+        } else {
+            out.push((col.name.clone(), .Text(raw.clone())))
+        }
+    }
+    out
+}
+
+// --- rendering (template components, escaped by default) ---
+
+priv fn admin_shell(title: str, body: Html) -> Response {
+    let page = el("html", [], [
+        el("head", [], [
+            el("meta", [("charset", "utf-8")], []),
+            el_text("title", [], title),
+            html_raw("<style>body{font-family:system-ui;margin:2rem}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.35rem .6rem}label{display:block;margin:.6rem 0}input{padding:.35rem}</style>"),
+        ]),
+        el("body", [], [body.clone()]),
+    ])
+    Response.html(200, "<!doctype html>${page.render()}")
+}
+
+priv fn cell_text(row: Row, col: Column) -> str {
+    match row.get(col.name) {
+        .Some(.Text(v)) => v.clone(),
+        .Some(.Int(v)) => "${v}",
+        .Some(.Real(v)) => "${v}",
+        .Some(.Bool(v)) => if v { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+priv fn admin_config(c: Context) -> AdminConfig {
+    c.admin.clone() ?? AdminConfig { table: Table.new(""), base: "".clone() }
+}
+
+priv fn admin_list(c: Context) -> Response {
+    let cfg = admin_config(c)
+    let rows = admin_rows(c, cfg.table.name)
+    let head_cells: Vec<Html> = []
+    for col in cfg.table.columns {
+        head_cells.push(el_text("th", [], col.name))
+    }
+    head_cells.push(el_text("th", [], ""))
+    let body_rows: Vec<Html> = []
+    for row in rows {
+        let cells: Vec<Html> = []
+        for col in cfg.table.columns {
+            cells.push(el_text("td", [], cell_text(row, col)))
+        }
+        let id: i64 = row.int("id")
+        cells.push(el("td", [], [
+            el_text("a", [("href", "${cfg.base}/${id}")], "view"),
+            html_text(" "),
+            el_text("a", [("href", "${cfg.base}/${id}/edit")], "edit"),
+        ]))
+        body_rows.push(el("tr", [], cells))
+    }
+    admin_shell("${cfg.table.name} admin", fragment([
+        el_text("h1", [], cfg.table.name),
+        el("p", [], [el_text("a", [("href", "${cfg.base}/new")], "New ${cfg.table.name}")]),
+        el("table", [], [
+            el("thead", [], [el("tr", [], head_cells)]),
+            el("tbody", [], body_rows),
+        ]),
+        when(rows.is_empty(), el_text("p", [], "No rows yet.")),
+    ]))
+}
+
+priv fn admin_form(cfg: AdminConfig, action: str, row: Option<Row>, submit: str) -> Html {
+    let fields: Vec<Html> = []
+    for col in cfg.table.columns {
+        if !editable(col) { continue }
+        let value: str = match row {
+            .Some(r) => cell_text(r.clone(), col.clone()),
+            .None => "".clone(),
+        }
+        let input: Html = if col.kind == "boolean" {
+            let attrs: Vec<(str, str)> = [("type", "checkbox"), ("name", col.name.clone())]
+            if value == "true" { attrs.push(("checked", "checked")) }
+            el("input", attrs, [])
+        } else {
+            let kind: str = if col.kind == "integer" || col.kind == "real" { "number" } else { "text" }
+            el("input", [("type", kind), ("name", col.name.clone()), ("value", value)], [])
+        }
+        fields.push(el("label", [], [html_text("${col.name} "), input]))
+    }
+    fields.push(el_text("button", [("type", "submit")], submit))
+    el("form", [("method", "post"), ("action", action.clone())], fields)
+}
+
+priv fn admin_new(c: Context) -> Response {
+    let cfg = admin_config(c)
+    admin_shell("New ${cfg.table.name}", fragment([
+        el_text("h1", [], "New ${cfg.table.name}"),
+        admin_form(cfg.clone(), cfg.base.clone(), .None, "Create"),
+        el("p", [], [el_text("a", [("href", cfg.base.clone())], "Back to list")]),
+    ]))
+}
+
+priv fn admin_detail(c: Context) -> Response {
+    let cfg = admin_config(c)
+    let id: i64 = std.num.parse_i64(c.param("id") ?? "0") ?? 0
+    match admin_find(c, cfg.table.name, id) {
+        .None => Response.html(404, "<!doctype html><h1>Not found</h1>"),
+        .Some(row) => {
+            let items: Vec<Html> = []
+            for col in cfg.table.columns {
+                items.push(el("tr", [], [
+                    el_text("th", [], col.name),
+                    el_text("td", [], cell_text(row.clone(), col.clone())),
+                ]))
+            }
+            admin_shell("${cfg.table.name} #${id}", fragment([
+                el_text("h1", [], "${cfg.table.name} #${id}"),
+                el("table", [], items),
+                el("p", [], [
+                    el_text("a", [("href", "${cfg.base}/${id}/edit")], "Edit"),
+                    html_text(" "),
+                    el_text("a", [("href", cfg.base.clone())], "Back to list"),
+                ]),
+                el("form", [("method", "post"), ("action", "${cfg.base}/${id}/delete")], [
+                    el_text("button", [("type", "submit")], "Delete"),
+                ]),
+            ]))
+        }
+    }
+}
+
+priv fn admin_edit(c: Context) -> Response {
+    let cfg = admin_config(c)
+    let id: i64 = std.num.parse_i64(c.param("id") ?? "0") ?? 0
+    match admin_find(c, cfg.table.name, id) {
+        .None => Response.html(404, "<!doctype html><h1>Not found</h1>"),
+        .Some(row) => admin_shell("Edit ${cfg.table.name} #${id}", fragment([
+            el_text("h1", [], "Edit ${cfg.table.name} #${id}"),
+            admin_form(cfg.clone(), "${cfg.base}/${id}", .Some(row.clone()), "Save"),
+            el("p", [], [el_text("a", [("href", cfg.base.clone())], "Back to list")]),
+        ])),
+    }
+}
+
+priv fn redirect_list(cfg: AdminConfig) -> Response {
+    Response.text(303, "").with_header("Location", cfg.base.clone())
+}
+
+priv fn admin_create(c: Context) -> Response {
+    let cfg = admin_config(c)
+    let _ = admin_insert(c, cfg.table.name, fields_from_form(cfg.table.clone(), form_fields(c)))
+    redirect_list(cfg)
+}
+
+priv fn admin_update(c: Context) -> Response {
+    let cfg = admin_config(c)
+    let id: i64 = std.num.parse_i64(c.param("id") ?? "0") ?? 0
+    let _ = admin_update_row(c, cfg.table.name, id, fields_from_form(cfg.table.clone(), form_fields(c)))
+    redirect_list(cfg)
+}
+
+priv fn admin_delete(c: Context) -> Response {
+    let cfg = admin_config(c)
+    let id: i64 = std.num.parse_i64(c.param("id") ?? "0") ?? 0
+    let _ = admin_delete_row(c, cfg.table.name, id)
+    redirect_list(cfg)
+}

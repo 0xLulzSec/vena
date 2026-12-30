@@ -1,0 +1,9 @@
+namespace app.api.notes
+
+pub fn get(ctx: vena.Context) -> vena.Response {
+    vena.Response.text(200, "notes list")
+}
+
+pub fn post(ctx: vena.Context) -> vena.Response {
+    vena.Response.text(201, "note created")
+}

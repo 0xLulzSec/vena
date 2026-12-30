@@ -1,0 +1,187 @@
+namespace vena
+
+// Security pack: CSRF protection and rate limiting as before-middleware,
+// Django/Laravel style. Stored handler fns cannot capture config or carry
+// ambient services (Clock included), so config + limiter state travel as
+// data in Context (App.with_security) and the current time travels as
+// Context.now (unix seconds), supplied by the adapter via
+// App.handle_at(app, request, vena.unix_now()) or App.set_now.
+//
+//   let security = vena.security_open(vena.SecurityConfig {
+//       csrf_secret: env_secret,
+//       csrf_exempt: ["/api/"],       // token-auth APIs skip CSRF
+//       rate_limit: 100,              // requests per window per client
+//       rate_window: 60,              // seconds; 0 limit disables
+//   })
+//   app.with_security(security.share())
+//   app.before(vena.csrf_protect)
+//   app.before(vena.rate_limit)
+//
+// Note: Blood's crypto is pre-alpha and unaudited upstream.
+
+pub struct SecurityConfig {
+    csrf_secret: str = "",
+    csrf_exempt: Vec<str> = [],
+    rate_limit: u64 = 0,
+    rate_window: u64 = 60,
+}
+
+pub struct RateBucket {
+    window_start: u64 = 0,
+    count: u64 = 0,
+}
+
+pub struct SecurityStore {
+    config: SecurityConfig,
+    buckets: Map<str, RateBucket>,
+}
+
+pub fn security_open(config: SecurityConfig) -> std.sync.Shared<std.sync.Mutex<SecurityStore>> {
+    std.sync.Shared.new_mutex(SecurityStore { config: config.clone(), buckets: Map.new<str, RateBucket>() })
+}
+
+// Wall clock for adapters/mains (needs the Clock service at the root).
+pub fn unix_now() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}
+
+// --- CSRF ---------------------------------------------------------------
+// Token is derived per session: blake3(secret || ":" || session_token).
+// Rotating the session (login / privilege change) rotates the CSRF token.
+
+pub fn csrf_token_for(secret: str, session_token: str) -> str {
+    let material: str = "csrf:${secret}:${session_token}"
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))
+}
+
+pub fn Context.csrf_token(c: Context) -> str {
+    let session_token: str = c.cookie("vena_session") ?? return ""
+    match c.security {
+        .Some(store) => std.sync.Shared.with_mutex(store, { mut s =>
+            csrf_token_for(s.config.csrf_secret, session_token)
+        }),
+        .None => csrf_token_for("", session_token),
+    }
+}
+
+// Hidden form field, Django {% csrf_token %} style.
+pub fn Context.csrf_field(c: Context) -> str {
+    "<input type=\"hidden\" name=\"_csrf\" value=\"${c.csrf_token()}\">"
+}
+
+// Attach the token for JS clients: readable cookie + header. The session
+// cookie itself stays HttpOnly; this one is deliberately not.
+pub fn Response.with_csrf_token(move r: Response, token: str) -> Response {
+    let r1: Response = r.with_header("x-csrf-token", token)
+    r1.with_header("set-cookie", "vena_csrf=${token}; Path=/; SameSite=Lax")
+}
+
+priv fn const_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        if a.byte(i) != b.byte(i) { diff += 1 }
+        i += 1
+    }
+    diff == 0
+}
+
+priv fn form_field(body: str, name: str) -> Option<str> {
+    for pair in body.split("&") {
+        let kv = pair.split("=")
+        if kv.len() >= 2 && kv[0] == name {
+            return .Some(decode(kv[1].clone()))
+        }
+    }
+    .None
+}
+
+// Before-middleware: safe methods pass; mutating methods must present the
+// session's CSRF token via x-csrf-token header or _csrf form field.
+// Paths under a csrf_exempt prefix pass (e.g. bearer-token APIs).
+// Without a session cookie there is nothing to forge, so it passes —
+// pair with auth middleware for routes that require a session.
+pub fn csrf_protect(ctx: Context) -> Option<Response> {
+    let method: Method = ctx.request.method
+    if method == .Get || method == .Head || method == .Options {
+        return .None
+    }
+    let session_token: str = ctx.cookie("vena_session") ?? return .None
+    let checked: (bool, str) = match ctx.security {
+        .Some(store) => std.sync.Shared.with_mutex(store, { mut s =>
+            let exempt: bool = false
+            for prefix in s.config.csrf_exempt {
+                if ctx.request.path.starts_with(prefix) { exempt = true }
+            }
+            (exempt, s.config.csrf_secret.clone())
+        }),
+        .None => (false, ""),
+    }
+    if checked.0 { return .None }
+    let secret: str = checked.1.clone()
+    let expected: str = csrf_token_for(secret, session_token)
+    let presented: str = ctx.header("x-csrf-token") ?? form_field(ctx.request.body, "_csrf") ?? ""
+    if const_time_eq(presented, expected) {
+        return .None
+    }
+    .Some(Response.error(403, "csrf token mismatch"))
+}
+
+// --- Rate limiting ------------------------------------------------------
+// Fixed window per client key. Key: first x-forwarded-for entry, else
+// x-real-ip, else "unknown" (adapter may set these from the socket peer;
+// only trust them behind a proxy that overwrites them).
+
+pub fn Context.client_key(c: Context) -> str {
+    let forwarded: str = c.header("x-forwarded-for") ?? ""
+    if !forwarded.is_empty() {
+        let first = forwarded.split(",")
+        if first.len() > 0 && !first[0].trim().is_empty() {
+            return first[0].trim().clone()
+        }
+    }
+    let real_ip: str = c.header("x-real-ip") ?? ""
+    if !real_ip.is_empty() { return real_ip.clone() }
+    "unknown"
+}
+
+// Returns (allowed, retry_after_seconds). limit == 0 disables.
+pub fn rate_check(store: std.sync.Shared<std.sync.Mutex<SecurityStore>>, key: str, now: u64) -> (bool, u64) {
+    std.sync.Shared.with_mutex(store, { mut s =>
+        let limit: u64 = s.config.rate_limit
+        let window: u64 = if s.config.rate_window == 0 { 60 } else { s.config.rate_window }
+        let result: (bool, u64) = (true, 0)
+        if limit > 0 {
+            let bucket: RateBucket = s.buckets.lookup(key) ?? RateBucket { window_start: now, count: 0 }
+            if now >= bucket.window_start + window {
+                s.buckets.insert(key.clone(), RateBucket { window_start: now, count: 1 })
+            } else if bucket.count >= limit {
+                result = (false, bucket.window_start + window - now)
+            } else {
+                s.buckets.insert(key.clone(), RateBucket { window_start: bucket.window_start, count: bucket.count + 1 })
+            }
+        }
+        result
+    })
+}
+
+// Before-middleware: 429 + Retry-After when the client is over budget.
+// Needs Context.now set (App.handle_at / App.set_now); with now == 0 all
+// requests share one window starting at 0, which still limits bursts.
+pub fn rate_limit(ctx: Context) -> Option<Response> {
+    match ctx.security {
+        .Some(store) => {
+            let result: (bool, u64) = rate_check(store, ctx.client_key(), ctx.now)
+            if result.0 {
+                .None
+            } else {
+                let resp = Response.error(429, "too many requests")
+                .Some(resp.with_header("retry-after", "${result.1}"))
+            }
+        },
+        .None => .None,
+    }
+}

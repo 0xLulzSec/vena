@@ -1,0 +1,6 @@
+namespace app.users.id
+
+pub fn page(ctx: vena.Context) -> str {
+    let id: i64 = app.routes_gen.users_id(ctx) ?? -1
+    "<h1>User ${id}</h1>"
+}

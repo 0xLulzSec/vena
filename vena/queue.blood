@@ -7,40 +7,116 @@ namespace vena
 pub struct Job {
     name: str,
     payload: str,
+    id: u64 = 0,
+    // Unix seconds when the job becomes due; 0 = immediately.
+    run_at: u64 = 0,
+    attempts: u64 = 0,
+    // 0 = retry forever; otherwise dead-letter after this many failures.
+    max_attempts: u64 = 0,
 }
 
 pub struct QueueStore {
     jobs: Vec<Job> = [],
+    dead: Vec<Job> = [],
     done: u64 = 0,
+    next_id: u64 = 1,
 }
 
 pub fn queue_open() -> std.sync.Shared<std.sync.Mutex<QueueStore>> {
-    std.sync.Shared.new_mutex(QueueStore { jobs: [], done: 0 })
+    std.sync.Shared.new_mutex(QueueStore { jobs: [], dead: [], done: 0, next_id: 1 })
 }
 
 pub fn queue_push(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, name: str, payload: str) {
+    let _ = queue_push_at(queue, name, payload, 0, 0)
+}
+
+// Scheduled push: due at run_at (unix seconds), dead-lettered after
+// max_attempts failures (0 = retry forever). Returns the job id.
+pub fn queue_push_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, name: str, payload: str, run_at: u64, max_attempts: u64) -> u64 {
     std.sync.Shared.with_mutex(queue, { mut store =>
-        store.jobs.push(Job { name: name.clone(), payload: payload.clone() })
+        let id: u64 = store.next_id
+        store.next_id += 1
+        store.jobs.push(Job { name: name.clone(), payload: payload.clone(), id, run_at, attempts: 0, max_attempts })
+        id
     })
 }
 
+// Legacy pop: only immediately-due jobs (run_at == 0). Workers with a
+// clock should use queue_pop_at(queue, vena.unix_now()).
 pub fn queue_pop(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> Option<Job> {
+    queue_pop_at(queue, 0)
+}
+
+// Pop the earliest due job (run_at <= now; ties keep FIFO order).
+// Future jobs stay queued — that is the scheduler.
+pub fn queue_pop_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, now: u64) -> Option<Job> {
     std.sync.Shared.with_mutex(queue, { mut store =>
-        if store.jobs.is_empty() {
-            .None
-        } else {
-            let job: Job = store.jobs[0].clone()
+        let best: u64 = store.jobs.len()
+        let i: u64 = 0
+        while i < store.jobs.len() {
+            if store.jobs[i].run_at <= now {
+                if best >= store.jobs.len() || store.jobs[i].run_at < store.jobs[best].run_at {
+                    best = i
+                }
+            }
+            i += 1
+        }
+        let result: Option<Job> = .None
+        if best < store.jobs.len() {
+            let job: Job = store.jobs[best].clone()
             let rest: Vec<Job> = []
-            let i: u64 = 1
-            while i < store.jobs.len() {
-                rest.push(store.jobs[i].clone())
-                i += 1
+            let j: u64 = 0
+            while j < store.jobs.len() {
+                if j != best { rest.push(store.jobs[j].clone()) }
+                j += 1
             }
             store.jobs = rest
             store.done += 1
-            .Some(job)
+            result = .Some(job)
         }
+        result
     })
+}
+
+// Report a failed job: requeue with exponential backoff
+// (base * 2^attempts, capped at 1h), or dead-letter when attempts
+// reach max_attempts. Returns true when requeued.
+pub fn queue_fail(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, job: Job, now: u64, base_backoff: u64) -> bool {
+    std.sync.Shared.with_mutex(queue, { mut store =>
+        let failed: Job = job.clone()
+        failed.attempts += 1
+        let requeued: bool = false
+        if failed.max_attempts == 0 || failed.attempts < failed.max_attempts {
+            let shift: u64 = if failed.attempts > 10 { 10 } else { failed.attempts }
+            let delay: u64 = base_backoff * (1 << shift)
+            failed.run_at = now + if delay > 3600 { 3600 } else { delay }
+            store.jobs.push(failed.clone())
+            requeued = true
+        } else {
+            store.dead.push(failed.clone())
+        }
+        requeued
+    })
+}
+
+// Earliest run_at among pending jobs — how long a worker may sleep.
+// .None when the queue is empty.
+pub fn queue_next_due(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> Option<u64> {
+    std.sync.Shared.with_mutex(queue, { mut store =>
+        let result: Option<u64> = .None
+        let i: u64 = 0
+        while i < store.jobs.len() {
+            if result is .None || store.jobs[i].run_at < (result ?? 0) {
+                result = .Some(store.jobs[i].run_at)
+            }
+            i += 1
+        }
+        result
+    })
+}
+
+pub fn queue_dead_len(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> u64 {
+    std.sync.Shared.with_mutex(queue, { mut store => store.dead.len() })
 }
 
 pub fn queue_len(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> u64 {
@@ -54,6 +130,15 @@ pub fn Context.enqueue(c: Context, name: str, payload: str) -> bool {
             true
         }
         .None => false,
+    }
+}
+
+// Delayed job: due delay_secs after Context.now, dead-lettered after
+// max_attempts failures. Returns the job id (0 = no queue wired).
+pub fn Context.enqueue_delayed(c: Context, name: str, payload: str, delay_secs: u64, max_attempts: u64) -> u64 {
+    match c.queue {
+        .Some(queue) => queue_push_at(queue, name, payload, c.now + delay_secs, max_attempts),
+        .None => 0,
     }
 }
 

@@ -4,6 +4,6 @@ Package {
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "vena", source: .Path { path: "../vena" }, caps: [] }
+        Dep { name: "vena", caps: [] }
     ]
 }

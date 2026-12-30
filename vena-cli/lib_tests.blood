@@ -1,0 +1,43 @@
+namespace vena_cli
+
+test "codegen v2 per-method exports" {
+    let files: Vec<str> = ["app/api/notes/route.blood"]
+    let sources: Vec<str> = ["namespace app.api.notes\npub fn get(ctx: vena.Context) -> vena.Response { vena.Response.text(200, \"g\") }\npub fn delete(ctx: vena.Context) -> vena.Response { vena.Response.text(200, \"d\") }\n"]
+    let out = gen_routes_with(files, sources)
+    assert out.contains("a.get(\"/api/notes\", app.api.notes.get)")
+    assert out.contains("a.delete(\"/api/notes\", app.api.notes.delete)")
+    assert !out.contains("a.post")
+    assert !out.contains("handler")
+}
+
+test "codegen v2 legacy handler fallback" {
+    let files: Vec<str> = ["app/api/health/route.blood"]
+    let sources: Vec<str> = ["namespace app.api.health\npub fn handler(ctx: vena.Context) -> vena.Response { vena.Response.text(200, \"ok\") }\n"]
+    let out = gen_routes_with(files.clone(), sources)
+    assert out.contains("a.get(\"/api/health\", app.api.health.handler)")
+    assert out.contains("a.post(\"/api/health\", app.api.health.handler)")
+    // No source available: same fallback.
+    assert gen_routes(files).contains("app.api.health.handler")
+}
+
+test "codegen v2 exported methods detection" {
+    assert exported_methods("pub fn post(ctx: vena.Context) -> vena.Response {}") == ["post"]
+    assert exported_methods("pub fn handler(ctx: vena.Context) -> vena.Response {}").is_empty()
+    assert exported_methods("priv fn get(ctx: vena.Context) -> vena.Response {}").is_empty()
+}
+
+test "codegen v2 typed params" {
+    assert route_pattern("app/users/[id:int]/page.blood") == .Some("/users/{id}")
+    assert handler_ref("app/users/[id:int]/page.blood") == .Some("app.users.id.page")
+    assert typed_params("app/users/[id:int]/page.blood") == [("id", "int")]
+    assert typed_params("app/users/[id]/page.blood").is_empty()
+    assert typed_params("app/x/[bad:uuid]/page.blood").is_empty()
+    let files: Vec<str> = ["app/users/[id:int]/page.blood", "app/shop/[price:float]/route.blood"]
+    let sources: Vec<str> = ["namespace app.users.id\npub fn page(ctx: vena.Context) -> str { \"u\" }\n", "namespace app.shop.price\npub fn get(ctx: vena.Context) -> vena.Response { vena.Response.text(200, \"p\") }\n"]
+    let out = gen_routes_with(files, sources)
+    assert out.contains("a.page(\"/users/{id}\", app.users.id.page)")
+    assert out.contains("a.get(\"/shop/{price}\", app.shop.price.get)")
+    assert out.contains("pub fn users_id(ctx: vena.Context) -> Option<i64> { param_int(ctx, \"id\") }")
+    assert out.contains("pub fn shop_price(ctx: vena.Context) -> Option<f64> { param_float(ctx, \"price\") }")
+    assert out.contains("pub fn param_bool")
+}

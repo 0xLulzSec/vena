@@ -1,0 +1,131 @@
+namespace vena
+
+priv fn ok_handler(ctx: Context) -> Response {
+    Response.text(200, "ok")
+}
+
+priv fn csrf_echo(ctx: Context) -> Response {
+    let resp = Response.text(200, ctx.csrf_token())
+    resp.with_csrf_token(ctx.csrf_token())
+}
+
+priv fn req(method: Method, path: str, headers: Vec<(str, str)>, body: str) -> Request {
+    let r = Request.new(method, path)
+    r.headers = headers.clone()
+    r.body = body.clone()
+    move r
+}
+
+priv fn header_of(resp: Response, name: str) -> str {
+    for pair in resp.headers {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+test "session expires after ttl and purge removes it" {
+    let store = sessions_open_with_ttl(60)
+    let token: str = session_create_at(store, 7, "secret", 1000)
+    assert (session_user_id_at(store, token, 1059) ?? 0) == 7
+    assert session_user_id_at(store, token, 1060) is .None
+    // lazy expiry already deleted it
+    assert sessions_purge_expired(store, 2000) == 0
+    let a: str = session_create_at(store, 1, "secret", 1000)
+    let b: str = session_create_at(store, 2, "secret", 5000)
+    assert a != b
+    assert sessions_purge_expired(store, 2000) == 1
+    assert (session_user_id_at(store, b, 2000) ?? 0) == 2
+    std.sync.Shared.release_mutex(move store)
+}
+
+test "session rotation kills old token, keeps user" {
+    let store = sessions_open_with_ttl(60)
+    let old: str = session_create_at(store, 9, "secret", 1000)
+    let rotated: str = session_rotate(store, old, "secret", 1010) ?? ""
+    assert !rotated.is_empty() && rotated != old
+    assert session_user_id_at(store, old, 1011) is .None
+    assert (session_user_id_at(store, rotated, 1011) ?? 0) == 9
+    // rotating an unknown/expired token fails
+    assert session_rotate(store, old, "secret", 1012) is .None
+    assert session_rotate(store, rotated, "secret", 9999) is .None
+    std.sync.Shared.release_mutex(move store)
+}
+
+test "csrf blocks forged post, allows token header and form field" {
+    let sessions = sessions_open()
+    let token: str = session_create(sessions, 3, "secret")
+    let security = security_open(SecurityConfig { csrf_secret: "s3cr3t", csrf_exempt: ["/api/"], rate_limit: 0, rate_window: 60 })
+    let app = App.new()
+    app.with_sessions(sessions.share())
+    app.with_security(security.share())
+    app.before(csrf_protect)
+    app.post("/transfer", ok_handler)
+    app.post("/api/notes", ok_handler)
+    app.get("/form", csrf_echo)
+    let cookie: Vec<(str, str)> = [("cookie", "vena_session=${token}")]
+    // forged: session cookie, no token
+    let forged = app.handle(move req(.Post, "/transfer", cookie, "amount=100"))
+    assert forged.status == 403
+    // valid header token
+    let good: str = csrf_token_for("s3cr3t", token)
+    let with_header = app.handle(move req(.Post, "/transfer", [("cookie", "vena_session=${token}"), ("x-csrf-token", good.clone())], ""))
+    assert with_header.status == 200
+    // valid form field
+    let with_form = app.handle(move req(.Post, "/transfer", cookie.clone(), "_csrf=${good}&amount=5"))
+    assert with_form.status == 200
+    // exempt prefix passes without token
+    let exempt = app.handle(move req(.Post, "/api/notes", cookie.clone(), "{}"))
+    assert exempt.status == 200
+    // safe method passes and ctx.csrf_token matches the derived token
+    let form = app.handle(move req(.Get, "/form", cookie, ""))
+    assert form.status == 200
+    assert form.body == good
+    assert header_of(form, "x-csrf-token") == good
+    app.close()
+    std.sync.Shared.release_mutex(move sessions)
+    std.sync.Shared.release_mutex(move security)
+}
+
+test "rate limit returns 429 with retry-after, resets next window" {
+    let security = security_open(SecurityConfig { csrf_secret: "", csrf_exempt: [], rate_limit: 2, rate_window: 60 })
+    let app = App.new()
+    app.with_security(security.share())
+    app.before(rate_limit)
+    app.get("/api/notes", ok_handler)
+    let ip: Vec<(str, str)> = [("x-forwarded-for", "1.2.3.4, 10.0.0.1")]
+    assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1000).status == 200
+    assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1001).status == 200
+    let blocked = app.handle_at(move req(.Get, "/api/notes", ip, ""), 1002)
+    assert blocked.status == 429
+    assert header_of(blocked, "retry-after") == "58"
+    // other client unaffected, same client ok in next window
+    assert app.handle_at(move req(.Get, "/api/notes", [("x-real-ip", "5.6.7.8")], ""), 1002).status == 200
+    assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1060).status == 200
+    app.close()
+    std.sync.Shared.release_mutex(move security)
+}
+
+test "queue delays, retries with backoff, dead-letters" {
+    let q = queue_open()
+    let id: u64 = queue_push_at(q, "later", "{}", 2000, 2)
+    assert id == 1
+    queue_push(q, "now", "{}")
+    // only the due job pops at t=1000
+    let first = queue_pop_at(q, 1000) ?? Job { name: "", payload: "" }
+    assert first.name == "now"
+    assert queue_pop_at(q, 1000) is .None
+    assert (queue_next_due(q) ?? 0) == 2000
+    // due at t=2000; fail -> backoff 10*2^1=20s, requeued
+    let job = queue_pop_at(q, 2000) ?? Job { name: "", payload: "" }
+    assert job.name == "later" && job.attempts == 0
+    assert queue_fail(q, job, 2000, 10)
+    assert queue_pop_at(q, 2019) is .None
+    let retry = queue_pop_at(q, 2020) ?? Job { name: "", payload: "" }
+    assert retry.attempts == 1
+    // second failure reaches max_attempts=2 -> dead letter
+    assert !queue_fail(q, retry, 2020, 10)
+    assert queue_dead_len(q) == 1
+    assert queue_len(q) == 0
+    assert queue_next_due(q) is .None
+    std.sync.Shared.release_mutex(move q)
+}

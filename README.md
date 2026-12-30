@@ -18,7 +18,7 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **43/43 green**
+> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **58/58 green**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
 > example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
@@ -1035,6 +1035,24 @@ OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
   same binary. See `vena-tls/README.md` for cert requirements
   (real leaf+chain; a lone self-signed cert is rejected).
 
+## Security, templates, admin, islands
+
+- **Sessions** expire (`sessions_open_with_ttl`) and rotate
+  (`ctx.rotate_session`); **CSRF** via `app.before(vena.csrf_protect)`
+  (header/form token, constant-time compare, exempt prefixes);
+  **rate limiting** via `app.before(vena.rate_limit)` (429 +
+  `Retry-After`). Adapters stamp `ctx.now` per request.
+- **Queues** support delays, exponential-backoff retries, and
+  dead-lettering (`ctx.enqueue_delayed`, `queue_pop_at`,
+  `queue_fail`).
+- **Template components** are Blood functions returning `vena.Html`,
+  escaped by default (`el`, `when`, `each`, slots as parameters).
+- **Admin**: `app.mount("/admin", vena.admin_app(table, store))`
+  generates list/detail/create/edit/delete HTML from a schema.
+- **Islands**: `vena.island(name, props_json, fallback)` +
+  `clients/js/island.js` hydrate only island components (lazy via
+  IntersectionObserver; WASM modules via `island_wasm`).
+
 ## Architecture and design rules
 
 Vena's architecture was shaped by three facts about Blood 0.0.28,
@@ -1111,7 +1129,7 @@ LICENSE               MIT (SQLite amalgamation is public domain)
 ## Testing
 
 ```sh
-blood test              # whole workspace: 43 tests
+blood test              # whole workspace: 58 tests
 blood test vena         # core only
 blood test vena-http    # adapter: parsing, keep-alive rules, static guard
 blood test vena-sqlite  # driver CRUD, migrations, injection safety
@@ -1196,34 +1214,33 @@ verified:
 
 Known limits today:
 
-- `route.blood` handlers register for GET+POST (branch on method);
-  per-method exports come with codegen v2.
-- Apps must live in this workspace until Vena is published as a
-  git-tagged Blood package.
-- Killing `vena dev` does not yet kill its child app process.
+- Apps can fetch Vena as a git-tagged package
+  (`blood pkg add github:0xLulzSec/vena@v0.2.0 --path vena`, same for
+  `vena-http`); the in-repo workspace remains the development setup.
 - SSE is batch-formatted. Channels/LiveView broadcast within one
   process (no Redis/cluster fan-out yet); LiveView diffs are
-  whole-mount HTML patches, click events only.
+  whole-mount HTML patches, click events only. Islands hydrate
+  JS/TS components today; the placeholder/loader API is WASM-ready.
 - One DB connection behind each actor (SQLite or Postgres); no
   reader pool yet. Postgres: IPv4/localhost, no TLS to the database.
 - WebSocket-over-TLS is not wired yet (plain HTTP WS is).
-- No template language, no WASM islands, no image optimization yet.
-- Sessions have no expiry/rotation; no CSRF or rate-limit middleware
-  yet.
+- No image optimization yet; template components are Blood functions,
+  not a `{{ }}` template language.
+- Admin generator mounts one table per app config; guard it with
+  before-middleware (no built-in auth, pagination, or search yet).
 
 Roadmap, roughly in order:
 
-Done since v0.1.0 planning: server-push channels (broadcast,
-presence, LiveView), Postgres driver behind the same actor protocol
-(SCRAM-SHA-256, verified live), and `vena-tls` HTTPS in the binary.
+Done: channels/presence/LiveView, Postgres driver, `vena-tls`
+HTTPS, codegen v2 (per-method exports, typed params `[id:int]`,
+`vena dev` kills its child), security pack (session expiry/rotation,
+CSRF, rate limiting), queue delays/retries/dead-letter, template
+components, admin CRUD generator, islands, git-tagged packages.
 
-1. Publish as a git-tagged package; standalone app scaffolds.
-2. Codegen v2: per-method route exports, typed route params.
-3. WASM client islands (Astro-style partial hydration).
-4. Queue delays/retries/scheduler; session expiry/rotation; CSRF and
-   rate-limit middleware.
-5. Image optimization, template components, admin generator.
-6. HTTP/2 adapter; reader-pool DB actors; cluster channel fan-out.
+1. HTTP/2 adapter; reader-pool DB actors; cluster channel fan-out.
+2. Image optimization; multi-model admin with auth/pagination/search.
+3. LiveView per-node diffs + form/input binding; long-lived SSE push.
+4. Persistent queues; Postgres TLS + DNS + pool.
 
 ## Contributing
 

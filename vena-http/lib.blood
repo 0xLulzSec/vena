@@ -251,7 +251,7 @@ priv fn handle_conn(app: vena.App, config: ServeConfig, move conn: std.os.Fd) ne
     }
 }
 
-priv fn dispatch(app: vena.App, config: ServeConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs } {
+priv fn dispatch(app: vena.App, config: ServeConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs, std.sys.Clock } {
     if req.method == .Get || req.method == .Head {
         let static_resp = serve_static(config, req)
         if static_resp is .Some(resp) { return resp.clone() }
@@ -259,7 +259,7 @@ priv fn dispatch(app: vena.App, config: ServeConfig, move req: vena.Request) -> 
     if req.method == .Head {
         req.method = .Get
     }
-    app.handle(move req)
+    app.handle_at(move req, vena.unix_now())
 }
 
 priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<vena.Request> needs { std.sys.Net } fails { std.sys.IoError } {

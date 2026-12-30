@@ -3,9 +3,16 @@ namespace vena_cli
 // Pure helpers for the vena CLI: file conventions -> generated registration.
 // Convention: app/users/[id]/page.blood declares `namespace app.users.id`
 // with `pub fn page(ctx: vena.Context) -> str`.
-// app/api/notes/route.blood declares `namespace app.api.notes` with
-// `pub fn handler(ctx: vena.Context) -> vena.Response`, registered
-// for GET and POST (branch on ctx.request.method inside).
+// app/api/notes/route.blood declares `namespace app.api.notes` and either
+// per-method exports (`pub fn get/post/put/patch/delete(ctx) -> Response`,
+// codegen v2: each exported method is registered separately) or the legacy
+// single `pub fn handler(ctx) -> Response`, registered for GET and POST
+// (branch on ctx.request.method inside). Per-method exports win when both
+// exist.
+// Typed params (codegen v2): app/users/[id:int]/page.blood routes to
+// /users/{id} (namespace app.users.id) and generates a typed accessor
+// `app.routes_gen.users_id(ctx) -> Option<i64>` plus generic
+// param_int/param_float/param_bool helpers. Types: int, float, bool, str.
 
 pub fn sanitize(segment: str) -> str {
     let out: str = ""
@@ -25,6 +32,23 @@ pub fn sanitize(segment: str) -> str {
     out
 }
 
+// Namespace piece for one path segment: [id:int] -> id, [...slug] -> slug,
+// (group) -> group, my-page -> my_page.
+pub fn segment_ns(segment: str) -> str {
+    if segment.starts_with("[...") && segment.ends_with("]") && segment.len() > 5 {
+        return sanitize(segment[4..segment.len() - 1].clone())
+    }
+    if segment.starts_with("[") && segment.ends_with("]") && segment.len() > 2 {
+        let inner: str = segment[1..segment.len() - 1].clone()
+        let colon: Option<u64> = try { .Some(inner.find(":")?) } catch { _ => .None }
+        if colon is .Some(at) {
+            return sanitize(inner[0..at].clone())
+        }
+        return sanitize(inner)
+    }
+    sanitize(segment)
+}
+
 pub fn handler_ref(path: str) -> Option<str> {
     let parts = path.split("/")
     if parts.len() < 2 { return .None }
@@ -34,7 +58,7 @@ pub fn handler_ref(path: str) -> Option<str> {
     let i: u64 = 1
     while i + 1 < parts.len() {
         ns.push(".")
-        ns.push(sanitize(parts[i].clone()))
+        ns.push(segment_ns(parts[i].clone()))
         i += 1
     }
     if last == "page.blood" {
@@ -47,34 +71,199 @@ pub fn is_page(path: str) -> bool {
     path.ends_with("/page.blood") || path == "app/page.blood"
 }
 
-pub fn gen_routes(files: Vec<str>) -> str {
+// Route pattern for a file, with typed-param suffixes stripped:
+// app/users/[id:int]/page.blood -> /users/{id}. Delegates to
+// vena.file_route for everything else.
+pub fn route_pattern(path: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() < 2 || parts[0] != "app" { return .None }
+    let last: str = parts[parts.len() - 1].clone()
+    if last != "page.blood" && last != "route.blood" { return .None }
+    let out: str = ""
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        let seg: str = parts[i].clone()
+        if seg.starts_with("(") && seg.ends_with(")") {
+            i += 1
+            continue
+        }
+        out.push("/")
+        if seg.starts_with("[...") && seg.ends_with("]") && seg.len() > 5 {
+            out.push("{${segment_ns(seg)}...}")
+        } else if seg.starts_with("[") && seg.ends_with("]") && seg.len() > 2 {
+            out.push("{${segment_ns(seg)}}")
+        } else {
+            out.push(seg)
+        }
+        i += 1
+    }
+    if out.is_empty() { return .Some("/") }
+    .Some(out)
+}
+
+// Per-method exports found in a route.blood source, in canonical order.
+// Detection is textual: `pub fn get(` etc. at any indentation.
+pub fn exported_methods(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for method in ["get", "post", "put", "patch", "delete"] {
+        if source.contains("pub fn ${method}(") {
+            out.push(method.clone())
+        }
+    }
+    move out
+}
+
+// Typed params declared by a file path: [("id", "int"), ...].
+// Untyped [id] and [...slug] are not included; unknown types are ignored.
+pub fn typed_params(path: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for seg in path.split("/") {
+        if seg.starts_with("[") && !seg.starts_with("[...") && seg.ends_with("]") && seg.len() > 2 {
+            let inner: str = seg[1..seg.len() - 1].clone()
+            let colon: Option<u64> = try { .Some(inner.find(":")?) } catch { _ => .None }
+            if colon is .Some(at) {
+                let name: str = sanitize(inner[0..at].clone())
+                let kind: str = inner[at + 1..inner.len()].clone()
+                if kind == "int" || kind == "float" || kind == "bool" || kind == "str" {
+                    out.push((name, kind))
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn accessor_name(path: str, param: str) -> str {
+    let parts = path.split("/")
+    let out: str = ""
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        let piece: str = segment_ns(parts[i].clone())
+        if !piece.is_empty() {
+            if !out.is_empty() { out.push("_") }
+            out.push(piece)
+        }
+        i += 1
+    }
+    if out.is_empty() { return param.clone() }
+    // Path already ends with the param segment in the common case
+    // (users/[id:int] -> users_id); avoid users_id_id.
+    if out.ends_with("_${param}") || out == param { return out }
+    "${out}_${param}"
+}
+
+priv fn typed_helpers() -> str {
+    let out: str = ""
+    out.push("\npub fn param_int(ctx: vena.Context, name: str) -> Option<i64> {\n")
+    out.push("    let raw = ctx.param(name)?\n")
+    out.push("    try { .Some(std.num.parse_i64(raw)?) } catch { _ => .None }\n")
+    out.push("}\n")
+    out.push("\npub fn param_float(ctx: vena.Context, name: str) -> Option<f64> {\n")
+    out.push("    let raw = ctx.param(name)?\n")
+    out.push("    try { .Some(std.num.parse_f64(raw)?) } catch { _ => .None }\n")
+    out.push("}\n")
+    out.push("\npub fn param_bool(ctx: vena.Context, name: str) -> Option<bool> {\n")
+    out.push("    let raw = ctx.param(name)?\n")
+    out.push("    if raw == \"true\" { return .Some(true) }\n")
+    out.push("    if raw == \"false\" { return .Some(false) }\n")
+    out.push("    .None\n")
+    out.push("}\n")
+    out
+}
+
+// files and sources are parallel: sources[i] is the text of files[i]
+// (empty string when unreadable -> legacy handler fallback).
+pub fn gen_routes_with(files: Vec<str>, sources: Vec<str>) -> str {
     let out: str = "// Generated by `vena gen`. Do not edit.\n"
     out.push("namespace app.routes_gen\n\n")
     out.push("pub fn register(mut a: vena.App) {\n")
-    for file in files {
-        let pattern = vena.file_route(file.clone())
+    let accessors: str = ""
+    let i: u64 = 0
+    while i < files.len() {
+        let file: str = files[i].clone()
+        let source: str = if i < sources.len() { sources[i].clone() } else { "" }
+        let pattern = route_pattern(file.clone())
         let handler = handler_ref(file.clone())
         if pattern is .Some(p) && handler is .Some(h) {
             if is_page(file.clone()) {
                 out.push("    a.page(\"${p}\", ${h})\n")
             } else {
-                out.push("    a.get(\"${p}\", ${h})\n")
-                out.push("    a.post(\"${p}\", ${h})\n")
+                let methods = exported_methods(source)
+                if methods.is_empty() {
+                    out.push("    a.get(\"${p}\", ${h})\n")
+                    out.push("    a.post(\"${p}\", ${h})\n")
+                } else {
+                    // h is "<ns>.handler"; per-method refs are "<ns>.<method>".
+                    let ns: str = h[0..h.len() - 8].clone()
+                    for method in methods {
+                        out.push("    a.${method}(\"${p}\", ${ns}.${method})\n")
+                    }
+                }
+            }
+            for param in typed_params(file.clone()) {
+                let name: str = accessor_name(file.clone(), param.0.clone())
+                if param.1 == "int" {
+                    accessors.push("\npub fn ${name}(ctx: vena.Context) -> Option<i64> { param_int(ctx, \"${param.0}\") }\n")
+                } else if param.1 == "float" {
+                    accessors.push("\npub fn ${name}(ctx: vena.Context) -> Option<f64> { param_float(ctx, \"${param.0}\") }\n")
+                } else if param.1 == "bool" {
+                    accessors.push("\npub fn ${name}(ctx: vena.Context) -> Option<bool> { param_bool(ctx, \"${param.0}\") }\n")
+                } else {
+                    accessors.push("\npub fn ${name}(ctx: vena.Context) -> Option<str> { ctx.param(\"${param.0}\") }\n")
+                }
             }
         }
+        i += 1
     }
     out.push("}\n")
+    if !accessors.is_empty() {
+        out.push(typed_helpers())
+        out.push(accessors)
+    }
+    out
+}
+
+pub fn gen_routes(files: Vec<str>) -> str {
+    let sources: Vec<str> = []
+    for _file in files {
+        sources.push("")
+    }
+    gen_routes_with(files, sources)
+}
+
+pub fn route_table_with(files: Vec<str>, sources: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < files.len() {
+        let file: str = files[i].clone()
+        let source: str = if i < sources.len() { sources[i].clone() } else { "" }
+        let pattern = route_pattern(file.clone())
+        if pattern is .Some(p) {
+            if is_page(file.clone()) {
+                out.push("PAGE ${p}  <-  ${file}\n")
+            } else {
+                let methods = exported_methods(source)
+                if methods.is_empty() {
+                    out.push("API  GET,POST ${p}  <-  ${file}\n")
+                } else {
+                    let list: str = ""
+                    for method in methods {
+                        if !list.is_empty() { list.push(",") }
+                        list.push(method.upper())
+                    }
+                    out.push("API  ${list} ${p}  <-  ${file}\n")
+                }
+            }
+        }
+        i += 1
+    }
     out
 }
 
 pub fn route_table(files: Vec<str>) -> str {
-    let out: str = ""
-    for file in files {
-        let pattern = vena.file_route(file.clone())
-        if pattern is .Some(p) {
-            let kind: str = if is_page(file.clone()) { "PAGE" } else { "API " }
-            out.push("${kind} ${p}  <-  ${file}\n")
-        }
+    let sources: Vec<str> = []
+    for _file in files {
+        sources.push("")
     }
-    out
+    route_table_with(files, sources)
 }

@@ -1,0 +1,90 @@
+namespace vena
+
+priv fn notes_table() -> Table {
+    let t = Table.new("notes")
+    t.id()
+    t.text("title")
+    t.boolean("done")
+    t.integer("priority")
+    t.timestamps()
+    move t
+}
+
+priv fn admin_test_app() -> (App, std.sync.Shared<std.sync.Mutex<MemoryDb>>) {
+    let db = db_open()
+    let _ = db_insert(db, "notes", [("title", .Text("first <note>")), ("done", .Bool(false)), ("priority", .Int(1))])
+    let app = App.new()
+    let admin = admin_app(notes_table(), db.share())
+    app.mount("/admin", admin)
+    admin.close()
+    (move app, move db)
+}
+
+priv fn post_form(app: App, path: str, body: str) -> Response {
+    let req = Request.new(.Post, path)
+    req.body = body.clone()
+    app.handle(move req)
+}
+
+test "admin list detail and forms render escaped" {
+    let built = admin_test_app()
+    let app = move built.0
+    let db = move built.1
+    let list = app.handle(Request.new(.Get, "/admin"))
+    assert list.status == 200
+    assert list.body.contains("first &lt;note&gt;")
+    assert list.body.contains("href=\"/admin/new\"")
+    assert list.body.contains("href=\"/admin/1/edit\"")
+    let detail = app.handle(Request.new(.Get, "/admin/1"))
+    assert detail.status == 200
+    assert detail.body.contains("priority")
+    let missing = app.handle(Request.new(.Get, "/admin/99"))
+    assert missing.status == 404
+    let form = app.handle(Request.new(.Get, "/admin/new"))
+    assert form.body.contains("name=\"title\"")
+    assert form.body.contains("type=\"checkbox\"")
+    assert form.body.contains("action=\"/admin\"")
+    let edit = app.handle(Request.new(.Get, "/admin/1/edit"))
+    assert edit.body.contains("value=\"first &lt;note&gt;\"")
+    app.close()
+    std.sync.Shared.release_mutex(move db)
+}
+
+test "admin create update delete round trip" {
+    let built = admin_test_app()
+    let app = move built.0
+    let db = move built.1
+    let created = post_form(app, "/admin", "title=hello+world%21&done=on&priority=5")
+    assert created.status == 303
+    assert db_count(db, "notes") == 2
+    let row = db_find(db, "notes", 2) ?? Row { fields: [] }
+    assert row.text("title") == "hello world!"
+    assert row.bool("done")
+    assert row.int("priority") == 5
+    let updated = post_form(app, "/admin/2", "title=renamed&priority=9")
+    assert updated.status == 303
+    let row2 = db_find(db, "notes", 2) ?? Row { fields: [] }
+    assert row2.text("title") == "renamed"
+    assert row2.bool("done") == false
+    assert row2.int("priority") == 9
+    let deleted = post_form(app, "/admin/2/delete", "")
+    assert deleted.status == 303
+    assert db_count(db, "notes") == 1
+    app.close()
+    std.sync.Shared.release_mutex(move db)
+}
+
+test "admin_app_db uses parent store" {
+    let db = db_open()
+    let _ = db_insert(db, "notes", [("title", .Text("via parent")), ("done", .Bool(true)), ("priority", .Int(2))])
+    let app = App.new()
+    app.with_db(db.share())
+    let admin = admin_app_db(notes_table())
+    app.mount("/admin", admin)
+    admin.close()
+    let list = app.handle(Request.new(.Get, "/admin"))
+    assert list.status == 200
+    assert list.body.contains("via parent")
+    app.close()
+    std.sync.Shared.release_mutex(move db)
+}

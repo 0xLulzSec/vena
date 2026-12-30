@@ -47,8 +47,14 @@ priv fn app_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoE
 
 priv fn gen(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let files = app_files(dir)?
-    std.sys.write_text("${dir}/routes.gen.blood", gen_routes(files.clone()))?
-    std.sys.Stdio.eprintln(route_table(files))
+    let sources: Vec<str> = []
+    for file in files {
+        let bytes = try { std.sys.Fs.read("${dir}/${file}")? } catch { _ => [] }
+        let text: str = try { str.from_utf8(bytes)? } catch { _ => "" }
+        sources.push(text)
+    }
+    std.sys.write_text("${dir}/routes.gen.blood", gen_routes_with(files.clone(), sources.clone()))?
+    std.sys.Stdio.eprintln(route_table_with(files, sources))
     std.sys.Stdio.eprintln("wrote ${dir}/routes.gen.blood")
 }
 
@@ -81,29 +87,55 @@ priv fn spawn_app(entry: str, dir: str) -> std.sys.IoChild needs { std.sys.Proce
     std.sys.spawn_io(cmd, options)?
 }
 
-priv fn dev(entry: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.eprintln("vena dev: ${entry} in ${dir} (watching .blood files)")
-    let seen: str = fingerprint(dir)?
+priv fn dev(entry: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln("vena dev: ${entry} in ${dir} (watching .blood files, Ctrl-C stops app too)")
+    // Watch SIGINT/SIGTERM/SIGHUP ourselves so the child app (spawned in
+    // its own process group) is aborted before we exit, instead of being
+    // orphaned when the terminal or a supervisor kills only `vena dev`.
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let done = dev_loop(entry, dir, move watcher)?
+    let _ = try { std.sys.Signals.close(move done)? } catch { _ => () }
+}
+
+priv fn dev_loop(entry: str, dir: str, move watcher: std.sys.SignalWatcher) -> std.sys.SignalWatcher needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let seen: str = try { fingerprint(dir)? } catch { _ => "" }
     while true {
-        let child = spawn_app(entry, dir)?
-        let outcome = try { watch(mut child, dir, seen)? } catch { _ => ("exited", seen.clone()) }
+        let child = try { spawn_app(entry, dir)? } catch { _ => { std.sys.Stdio.eprintln("vena dev: failed to spawn `blood run ${entry}` (is blood on PATH?)"); return move watcher } }
+        let outcome = try { watch(mut child, dir, seen, watcher)? } catch { _ => ("exited", seen.clone()) }
         child.abort()
+        if outcome.0 == "stopped" {
+            std.sys.Stdio.eprintln("vena dev: stopped, app killed")
+            return move watcher
+        }
         if outcome.0 == "exited" {
             std.sys.Stdio.eprintln("vena dev: app exited, waiting for changes")
-            while fingerprint(dir)? == seen {
+            while (try { fingerprint(dir)? } catch { _ => seen.clone() }) == seen {
+                if stop_requested(watcher) {
+                    std.sys.Stdio.eprintln("vena dev: stopped")
+                    return move watcher
+                }
                 std.time.sleep(std.time.Duration { ns: 500000000 })
             }
         } else {
             std.sys.Stdio.eprintln("vena dev: change detected, restarting")
         }
-        seen = fingerprint(dir)?
+        seen = try { fingerprint(dir)? } catch { _ => seen.clone() }
     }
+    move watcher
 }
 
-// Returns ("changed"|"exited", fingerprint-at-exit).
-priv fn watch(mut child: std.sys.IoChild, dir: str, seen: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn stop_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let got = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
+    got is .Some(_)
+}
+
+// Returns ("changed"|"exited"|"stopped", fingerprint-at-exit).
+priv fn watch(mut child: std.sys.IoChild, dir: str, seen: str, watcher: std.sys.SignalWatcher) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     while true {
         std.time.sleep(std.time.Duration { ns: 500000000 })
+        if stop_requested(watcher) {
+            return ("stopped", seen.clone())
+        }
         let now: str = fingerprint(dir)?
         if now != seen {
             return ("changed", now)
@@ -124,7 +156,7 @@ priv fn scaffold(name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     std.sys.write_text("${name}/public/style.css", "body { font-family: system-ui; margin: 2rem; }\n")?
     std.sys.write_text("${name}/app/layout.blood", "namespace app\n\npub fn layout(ctx: vena.Context, move children: str) -> str {\n    \"<html><head><title>${name}</title></head><body>$${children}</body></html>\"\n}\n")?
     std.sys.write_text("${name}/app/page.blood", "namespace app\n\npub fn page(ctx: vena.Context) -> str {\n    \"<h1>Hello from ${name}</h1>\"\n}\n")?
-    std.sys.write_text("${name}/app/api/health/route.blood", "namespace app.api.health\n\n@derive(std.Json)\npriv struct Health { ok: bool }\n\npub fn handler(ctx: vena.Context) -> vena.Response {\n    vena.json(200, Health { ok: true })\n}\n")?
+    std.sys.write_text("${name}/app/api/health/route.blood", "namespace app.api.health\n\n@derive(std.Json)\npriv struct Health { ok: bool }\n\npub fn get(ctx: vena.Context) -> vena.Response {\n    vena.json(200, Health { ok: true })\n}\n")?
     std.sys.Stdio.eprintln("created ${name}/ — add \"${name}\" to workspace.blood members, then: vena gen ${name} && vena dev app.main ${name}")
 }
 

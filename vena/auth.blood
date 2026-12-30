@@ -8,34 +8,108 @@ namespace vena
 pub struct Session {
     user_id: i64,
     data: Vec<(str, str)> = [],
+    created_at: u64 = 0,
+    // Unix seconds; 0 = never expires.
+    expires_at: u64 = 0,
 }
 
 pub struct SessionStore {
     sessions: Map<str, Session>,
     counter: u64 = 0,
+    // Default session lifetime in seconds; 0 = never expires.
+    ttl: u64 = 0,
 }
 
 pub fn sessions_open() -> std.sync.Shared<std.sync.Mutex<SessionStore>> {
-    std.sync.Shared.new_mutex(SessionStore { sessions: Map.new<str, Session>(), counter: 0 })
+    sessions_open_with_ttl(0)
+}
+
+pub fn sessions_open_with_ttl(ttl: u64) -> std.sync.Shared<std.sync.Mutex<SessionStore>> {
+    std.sync.Shared.new_mutex(SessionStore { sessions: Map.new<str, Session>(), counter: 0, ttl })
 }
 
 pub fn session_create(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, user_id: i64, secret: str) -> str {
+    session_create_at(store, user_id, secret, 0)
+}
+
+// now = unix seconds (Context.now / vena.unix_now()). Expiry is
+// now + store ttl when both are set; now == 0 keeps the legacy
+// never-expires behaviour for callers without a clock.
+pub fn session_create_at(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, user_id: i64, secret: str, now: u64) -> str {
     std.sync.Shared.with_mutex(store, { mut s =>
         s.counter += 1
         let material: str = "${secret}:${user_id}:${s.counter}"
         let digest = std.hash.blake3(std.bytes.of_str(material))
         let token: str = std.enc.hex_str(digest)
-        s.sessions.insert(token.clone(), Session { user_id, data: [] })
+        let expires_at: u64 = if now > 0 && s.ttl > 0 { now + s.ttl } else { 0 }
+        s.sessions.insert(token.clone(), Session { user_id, data: [], created_at: now, expires_at })
         token
     })
 }
 
-pub fn session_user_id(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, token: str) -> Option<i64> {
+// Rotate on login / privilege change (session-fixation defence): the
+// old token dies, a fresh one carries the same user + data, and the
+// CSRF token derived from it changes too. .None if the old token is
+// unknown or already expired.
+pub fn session_rotate(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, old_token: str, secret: str, now: u64) -> Option<str> {
     std.sync.Shared.with_mutex(store, { mut s =>
-        match s.sessions.lookup(token) {
-            .Some(session) => .Some(session.user_id),
-            .None => .None,
+        let result: Option<str> = .None
+        let existing = s.sessions.lookup(old_token)
+        if existing is .Some(session) {
+            s.sessions.remove(old_token)
+            if session.expires_at == 0 || now == 0 || now < session.expires_at {
+                s.counter += 1
+                let material: str = "${secret}:${session.user_id}:${s.counter}"
+                let digest = std.hash.blake3(std.bytes.of_str(material))
+                let token: str = std.enc.hex_str(digest)
+                let expires_at: u64 = if now > 0 && s.ttl > 0 { now + s.ttl } else { session.expires_at }
+                s.sessions.insert(token.clone(), Session { user_id: session.user_id, data: session.data.clone(), created_at: session.created_at, expires_at })
+                result = .Some(token)
+            }
         }
+        result
+    })
+}
+
+// Drop every expired session; returns how many were removed. Call
+// periodically from a scheduler/worker, or rely on lazy expiry in
+// session_user_id_at.
+pub fn sessions_purge_expired(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, now: u64) -> u64 {
+    std.sync.Shared.with_mutex(store, { mut s =>
+        let removed: u64 = 0
+        if now > 0 {
+            let kept: Map<str, Session> = Map.new<str, Session>()
+            for pair in s.sessions.entries() {
+                if pair.1.expires_at == 0 || now < pair.1.expires_at {
+                    kept.insert(pair.0.clone(), pair.1.clone())
+                } else {
+                    removed += 1
+                }
+            }
+            s.sessions = kept
+        }
+        removed
+    })
+}
+
+pub fn session_user_id(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, token: str) -> Option<i64> {
+    session_user_id_at(store, token, 0)
+}
+
+// Lazy expiry: an expired session is deleted and reads as logged out.
+// now == 0 skips the expiry check (legacy callers without a clock).
+pub fn session_user_id_at(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, token: str, now: u64) -> Option<i64> {
+    std.sync.Shared.with_mutex(store, { mut s =>
+        let result: Option<i64> = .None
+        let existing = s.sessions.lookup(token)
+        if existing is .Some(session) {
+            if session.expires_at > 0 && now > 0 && now >= session.expires_at {
+                s.sessions.remove(token)
+            } else {
+                result = .Some(session.user_id)
+            }
+        }
+        result
     })
 }
 
@@ -80,8 +154,19 @@ pub fn Context.cookie(c: Context, name: str) -> Option<str> {
 pub fn Context.session_user(c: Context) -> Option<i64> {
     let token: str = c.cookie("vena_session") ?? return .None
     match c.sessions {
-        .Some(store) => session_user_id(store, token),
+        .Some(store) => session_user_id_at(store, token, c.now),
         .None => .None,
+    }
+}
+
+// Rotate the caller's session (call after login / privilege change),
+// then set the returned token as the vena_session cookie. "" when
+// there is no live session to rotate.
+pub fn Context.rotate_session(c: Context, secret: str) -> str {
+    let token: str = c.cookie("vena_session") ?? return ""
+    match c.sessions {
+        .Some(store) => session_rotate(store, token, secret, c.now) ?? "",
+        .None => "",
     }
 }
 
@@ -91,7 +176,7 @@ pub fn Response.with_cookie(move r: Response, name: str, value: str, max_age: u6
 
 pub fn Context.create_session(c: Context, user_id: i64, secret: str) -> str {
     match c.sessions {
-        .Some(store) => session_create(store, user_id, secret),
+        .Some(store) => session_create_at(store, user_id, secret, c.now),
         .None => "",
     }
 }

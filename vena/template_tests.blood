@@ -1,0 +1,46 @@
+namespace vena
+
+priv fn card(title: str, children: Html) -> Html {
+    el("section", [("class", "card")], [
+        el_text("h2", [], title),
+        children.clone(),
+    ])
+}
+
+priv fn name_item(name: str) -> Html {
+    el_text("li", [], name)
+}
+
+test "template escapes text and attributes by default" {
+    let page: str = card("<script>alert(1)</script>", el_text("p", [("title", "a\"b")], "x & y")).render()
+    assert page == "<section class=\"card\"><h2>&lt;script&gt;alert(1)&lt;/script&gt;</h2><p title=\"a&quot;b\">x &amp; y</p></section>"
+    assert html_raw("<b>ok</b>").render() == "<b>ok</b>"
+    assert el("br", [], []).render() == "<br>"
+    assert el("input", [("type", "checkbox")], []).render() == "<input type=\"checkbox\">"
+}
+
+test "template conditional list and slots compose" {
+    let names: Vec<str> = ["ada", "<bob>"]
+    let list: str = el("ul", [], [each_str(names, name_item)]).render()
+    assert list == "<ul><li>ada</li><li>&lt;bob&gt;</li></ul>"
+    assert when(true, html_text("yes")).render() == "yes"
+    assert when(false, html_text("yes")).render() == ""
+    assert unless(false, html_text("no")).render() == "no"
+    assert either(true, html_text("a"), html_text("b")).render() == "a"
+    assert fragment([html_text("a"), html_raw("<hr>")]).render() == "a<hr>"
+    assert join_html([html_text("a"), html_text("b")], html_text(", ")).render() == "a, b"
+    let checked: str = el("input", attr_if(true, "checked", "checked"), []).render()
+    assert checked == "<input checked=\"checked\">"
+}
+
+test "island placeholder escapes props and loader is present" {
+    let html: str = island("counter", "{\"start\": 3}", el_text("button", [], "3")).render()
+    assert html == "<div data-island=\"counter\" data-props=\"{&quot;start&quot;: 3}\"><button>3</button></div>"
+    let lazy: str = island_lazy("chart", "{}", html_text("…")).render()
+    assert lazy.contains("data-island-lazy=\"1\"")
+    let wasm: str = island_wasm("sim", "/sim.wasm", "{}", html_text("loading")).render()
+    assert wasm.contains("data-wasm=\"/sim.wasm\"")
+    assert island_script("/island.js").render() == "<script type=\"module\" src=\"/island.js\"></script>"
+    assert island_loader_js().contains("VenaIslands")
+    assert island_loader().render().contains("data-island")
+}

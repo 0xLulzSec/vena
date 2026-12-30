@@ -67,10 +67,16 @@ pub struct Context {
     queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = .None,
     db_actor: Option<std.sync.Sink<DbRequest>> = .None,
     channels: Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> = .None,
+    admin: Option<AdminConfig> = .None,
+    security: Option<std.sync.Shared<std.sync.Mutex<SecurityStore>>> = .None,
+    // Unix seconds at request time; 0 = no clock supplied.
+    now: u64 = 0,
 }
 
 priv fn close_ctx(move ctx: Context) {
-    let Context { request, params, db, sessions, queue, db_actor, channels } = move ctx
+    let Context { request, params, db, sessions, queue, db_actor, channels, admin, security, now } = move ctx
+    let _ = now
+    let _ = admin
     match move db {
         .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
@@ -88,6 +94,10 @@ priv fn close_ctx(move ctx: Context) {
         .None => (),
     }
     match move channels {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    match move security {
         .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
     }
@@ -220,6 +230,9 @@ pub struct App {
     queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = .None,
     db_actor: Option<std.sync.Sink<DbRequest>> = .None,
     channels: Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> = .None,
+    admin: Option<AdminConfig> = .None,
+    security: Option<std.sync.Shared<std.sync.Mutex<SecurityStore>>> = .None,
+    now: u64 = 0,
 }
 
 pub fn App.with_db(mut app: App, move db: std.sync.Shared<std.sync.Mutex<MemoryDb>>) {
@@ -268,8 +281,24 @@ pub fn App.with_channels(mut app: App, move channels: std.sync.Shared<std.sync.M
     app.channels = .Some(channels)
 }
 
+pub fn App.with_security(mut app: App, move security: std.sync.Shared<std.sync.Mutex<SecurityStore>>) {
+    let old = move app.security
+    match move old {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
+    app.security = .Some(security)
+}
+
+// Supply the wall clock (unix seconds) handlers/middleware see as
+// Context.now. Adapters should prefer App.handle_at per request.
+pub fn App.set_now(mut app: App, now: u64) {
+    app.now = now
+}
+
 pub fn App.close(move app: App) {
-    let App { db, sessions, queue, db_actor, channels, .. } = move app
+    let App { db, sessions, queue, db_actor, channels, admin, security, .. } = move app
+    let _ = admin
     match move db {
         .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
@@ -290,9 +319,17 @@ pub fn App.close(move app: App) {
         .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
     }
+    match move security {
+        .Some(handle) => std.sync.Shared.release_mutex(move handle),
+        .None => (),
+    }
 }
 
 priv fn make_ctx(app: App, move request: Request, params: Vec<(str, str)>) -> Context {
+    make_ctx_at(app, move request, params, app.now)
+}
+
+priv fn make_ctx_at(app: App, move request: Request, params: Vec<(str, str)>, now: u64) -> Context {
     let db: Option<std.sync.Shared<std.sync.Mutex<MemoryDb>>> = match app.db {
         .Some(handle) => .Some(handle.share()),
         .None => .None,
@@ -313,11 +350,15 @@ priv fn make_ctx(app: App, move request: Request, params: Vec<(str, str)>) -> Co
         .Some(handle) => .Some(handle.share()),
         .None => .None,
     }
-    Context { request: move request, params: params.clone(), db, sessions, queue, db_actor, channels }
+    let security: Option<std.sync.Shared<std.sync.Mutex<SecurityStore>>> = match app.security {
+        .Some(handle) => .Some(handle.share()),
+        .None => .None,
+    }
+    Context { request: move request, params: params.clone(), db, sessions, queue, db_actor, channels, admin: app.admin.clone(), security, now }
 }
 
 pub fn App.new() -> App {
-    App { routes: [], pages: [], ws_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, channels: .None }
+    App { routes: [], pages: [], ws_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, channels: .None, admin: .None, security: .None, now: 0 }
 }
 
 // API route handlers, Next.js route.ts style.
@@ -379,6 +420,16 @@ pub fn App.after(mut app: App, hook: fn(Context, move Response) -> Response) {
 }
 
 pub fn App.mount(mut app: App, prefix: str, sub: App) {
+    // Admin sub-apps carry their schema as data; stamp the mount
+    // prefix for link building and adopt their store if we have none.
+    if sub.admin is .Some(cfg) {
+        let stamped = cfg.clone()
+        stamped.base = prefix.clone()
+        app.admin = .Some(stamped)
+    }
+    if app.db is .None && sub.db is .Some(handle) {
+        app.with_db(handle.share())
+    }
     let i: u64 = 0
     while i < sub.routes.len() {
         let route = sub.routes[i].clone()
@@ -393,6 +444,7 @@ pub fn App.mount(mut app: App, prefix: str, sub: App) {
         app.pages.push(PageRoute { pattern: join_path(prefix, page_route.pattern), page })
         j += 1
     }
+    // sub is borrowed: caller still owns it and closes it after mount.
 }
 
 priv fn join_path(prefix: str, pattern: str) -> str {
@@ -402,6 +454,13 @@ priv fn join_path(prefix: str, pattern: str) -> str {
 }
 
 pub fn App.handle(app: App, move request: Request) -> Response {
+    app.handle_at(move request, app.now)
+}
+
+// Handle with an explicit wall clock (unix seconds): adapters call
+// app.handle_at(request, vena.unix_now()) so session expiry, CSRF,
+// rate limiting, and delayed jobs see real time.
+pub fn App.handle_at(app: App, move request: Request, now: u64) -> Response {
     let allowed: Vec<str> = []
     let i: u64 = 0
     while i < app.routes.len() {
@@ -411,7 +470,7 @@ pub fn App.handle(app: App, move request: Request) -> Response {
             if route.method != request.method {
                 allowed.push(route.method.name())
             } else {
-                let ctx = make_ctx(app, move request.clone(), found.clone())
+                let ctx = make_ctx_at(app, move request.clone(), found.clone(), now)
                 let handler: fn(Context) -> Response = route.handler
                 let early = run_befores(app, ctx)
                 let resp: Response = match early {
@@ -431,7 +490,7 @@ pub fn App.handle(app: App, move request: Request) -> Response {
             let page_route = app.pages[j].clone()
             let params = match_pattern(page_route.pattern, request.path)
             if params is .Some(found) {
-                let ctx = make_ctx(app, move request.clone(), found.clone())
+                let ctx = make_ctx_at(app, move request.clone(), found.clone(), now)
                 let page: fn(Context) -> str = page_route.page
                 let early = run_befores(app, ctx)
                 if early is .Some(resp) {
@@ -454,7 +513,7 @@ pub fn App.handle(app: App, move request: Request) -> Response {
     if request.method == .Get {
         let live_html = app.live_render(move request.clone())
         if live_html is .Some(inner) {
-            let ctx = make_ctx(app, move request.clone(), [])
+            let ctx = make_ctx_at(app, move request.clone(), [], now)
             let early = run_befores(app, ctx)
             if early is .Some(resp) {
                 let out: Response = run_afters(app, ctx, move resp.clone()).clone()
@@ -467,7 +526,7 @@ pub fn App.handle(app: App, move request: Request) -> Response {
         }
     }
     if request.method == .Options && allowed.len() > 0 {
-        let ctx = make_ctx(app, move request.clone(), [])
+        let ctx = make_ctx_at(app, move request.clone(), [], now)
         let early = run_befores(app, ctx)
         let resp: Response = match early {
             .Some(resp) => resp.clone(),
@@ -483,7 +542,7 @@ pub fn App.handle(app: App, move request: Request) -> Response {
         return resp.with_header("Allow", allow)
     }
     if app.not_found_page is .Some(page) {
-        let ctx = make_ctx(app, move request.clone(), [])
+        let ctx = make_ctx_at(app, move request.clone(), [], now)
             let early = run_befores(app, ctx)
             if early is .Some(resp) {
                 let out: Response = run_afters(app, ctx, move resp.clone()).clone()
