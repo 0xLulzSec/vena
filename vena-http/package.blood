@@ -2,7 +2,8 @@ Package {
     name: "vena_http"
     version: "0.1.0"
     ffi: Ffi {}
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "vena", caps: [.Clock] }
     ]

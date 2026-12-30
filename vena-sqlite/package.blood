@@ -11,7 +11,7 @@ Package {
         linux: Link { libs: ["pthread", "dl", "m"] }
         macos: Link { libs: ["pthread", "dl", "m"] }
     }
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     deps: [
         Dep { name: "vena", caps: [.Clock] }
     ]

@@ -3,10 +3,10 @@ Package {
     version: "0.1.0"
     entry: "example.main"
     ffi: Ffi {}
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     deps: [
         Dep { name: "vena", source: .Path { path: "../vena" }, caps: [.Clock] }
-        Dep { name: "vena_sqlite", source: .Path { path: "../vena-sqlite" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "vena_http", source: .Path { path: "../vena-http" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "vena_sqlite", source: .Path { path: "../vena-sqlite" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true }
+        Dep { name: "vena_http", source: .Path { path: "../vena-http" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true }
     ]
 }

@@ -2,7 +2,7 @@ Package {
     name: "vena_postgres"
     version: "0.1.0"
     ffi: Ffi {}
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     deps: [
         Dep { name: "vena", caps: [.Clock] }
     ]
