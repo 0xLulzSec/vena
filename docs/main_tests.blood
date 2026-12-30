@@ -44,3 +44,49 @@ test "search api returns json results" {
     assert resp.body.contains("\"slug\":\"database\"")
     app.close()
 }
+
+test "tools encrypt decrypt roundtrip and wrong password rejected" {
+    let salt: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let nonce: Vec<u8> = std.bytes.of_str("123456789012")
+    let ciphertext: str = tools_encrypt("correct horse", "hello vena", salt, nonce) ?? ""
+    assert !ciphertext.is_empty()
+    assert (tools_decrypt("correct horse", ciphertext) ?? "") == "hello vena"
+    assert tools_decrypt("wrong password", ciphertext) is .None
+}
+
+test "tools blood-only vena1 roundtrip wrong password and tamper rejected" {
+    let salt: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let nonce: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let ciphertext: str = tools_encrypt_blood("correct horse", "hello blood only, longer than one keystream block for sure!!", salt, nonce) ?? ""
+    assert ciphertext.starts_with("vena1.")
+    assert (tools_decrypt_blood("correct horse", ciphertext) ?? "") == "hello blood only, longer than one keystream block for sure!!"
+    assert tools_decrypt_blood("wrong password", ciphertext) is .None
+    // Tamper: flip one base64 char in the middle of the payload.
+    let mid: u64 = ciphertext.len() / 2
+    let flipped: str = if ciphertext.byte(mid) == 65 { "B" } else { "A" }
+    let tampered: str = "${ciphertext[0..mid]}${flipped}${ciphertext[mid + 1..ciphertext.len()]}"
+    assert tools_decrypt_blood("correct horse", tampered) is .None
+    // Standard format still roundtrips and is not vena1-prefixed.
+    let std_ct: str = tools_encrypt("correct horse", "hello vena", salt, std.bytes.of_str("123456789012")) ?? ""
+    assert !std_ct.starts_with("vena1.")
+    assert (tools_decrypt("correct horse", std_ct) ?? "") == "hello vena"
+}
+
+test "tools page and api endpoints" {
+    let app = build_app()
+    let page = app.handle(move vena.Request.new(.Get, "/tools"))
+    assert page.status == 200
+    assert page.body.contains("Encryption tools")
+    assert page.body.contains("snippet-python")
+    let hash_req = vena.Request.new(.Post, "/api/tools/hash")
+    hash_req.body = "{\"text\":\"abc\",\"key\":\"key\"}"
+    let hash_resp = app.handle(move hash_req)
+    assert hash_resp.status == 200
+    // SHA-256("abc") and HMAC-SHA256("key", "abc") known vectors.
+    assert hash_resp.body.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert hash_resp.body.contains("9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab")
+    let pw_resp = app.handle(move vena.Request.new(.Get, "/api/tools/password?length=24"))
+    assert pw_resp.status == 200
+    assert pw_resp.body.contains("\"length\":24")
+    app.close()
+}

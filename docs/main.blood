@@ -239,9 +239,12 @@ pub fn build_app_with_seed(seed_hex: str) -> vena.App {
     move app
 }
 
-pub layer DocsApp(move seed_hex: str): vena.AppFactory {
+pub layer DocsApp(move seed_hex: str, move worker_counter: std.sync.Shared<std.sync.Mutex<u64>>): vena.AppFactory {
     fn build() -> vena.App {
-        build_app_with_seed(seed_hex)
+        // Unique seed per worker so salt/nonce derivation never repeats
+        // across workers in the same second.
+        let worker_id: u64 = std.sync.Shared.with_mutex(worker_counter, { mut n => let id: u64 = n; n = n + 1; id })
+        build_app_with_seed("${seed_hex}:worker-${worker_id}")
     }
 }
 
@@ -314,7 +317,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let seed_bytes: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => [] }
         let seed_hex: str = std.enc.hex_str(seed_bytes)
-        provide { DocsApp(move seed_hex) } {
+        provide { DocsApp(move seed_hex, move std.sync.Shared.new_mutex(0)) } {
         let public_dir: str = std.sys.Env.var("PUBLIC_DIR") ?? "public"
         let prerender_flag: str = std.sys.Env.var("PRERENDER") ?? ""
         if prerender_flag == "1" {

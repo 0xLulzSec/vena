@@ -7,12 +7,12 @@ async function postJson(url, body) {
 const $ = (id) => document.getElementById(id);
 $('btn-encrypt').onclick = async () => {
   $('enc-out').textContent = 'Encrypting…';
-  try { const d = await postJson('/api/tools/encrypt', {text: $('enc-text').value, password: $('enc-pass').value}); $('enc-out').textContent = d.ciphertext; }
+  try { const d = await postJson('/api/tools/encrypt', {text: $('enc-text').value, password: $('enc-pass').value, mode: $('enc-mode').value}); $('enc-out').textContent = d.ciphertext; }
   catch (e) { $('enc-out').textContent = 'Error: ' + e.message; }
 };
 $('btn-decrypt').onclick = async () => {
   $('enc-out').textContent = 'Decrypting…';
-  try { const d = await postJson('/api/tools/decrypt', {ciphertext: $('enc-text').value, password: $('enc-pass').value}); $('enc-out').textContent = d.text; }
+  try { const d = await postJson('/api/tools/decrypt', {ciphertext: $('enc-text').value, password: $('enc-pass').value, mode: $('enc-mode').value}); $('enc-out').textContent = d.text; }
   catch (e) { $('enc-out').textContent = 'Error: ' + e.message; }
 };
 $('btn-hash').onclick = async () => {

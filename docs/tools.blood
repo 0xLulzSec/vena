@@ -110,11 +110,103 @@ pub fn tools_decrypt(password: str, payload_b64: str) -> Option<str> {
     }
 }
 
-@derive(std.Json)
-priv struct EncryptInput { text: str = "", password: str = "" }
+
+// ---- Blood-only format (vena1.) -------------------------------------
+// Custom construction, pure Blood, NOT cross-language compatible and
+// unaudited: only Vena/Blood opens it.
+//   keys       = PBKDF2-HMAC-SHA256(password, salt, 600_000, 64 bytes)
+//                enc_key = keys[0..32], mac_key = keys[32..64]
+//   keystream  = BLAKE3(enc_key || nonce || counter_u64_be || "vena1-stream")
+//   ciphertext = plaintext XOR keystream
+//   tag        = HMAC-SHA256(mac_key, "vena1" || salt || nonce || ciphertext)
+//   payload    = "vena1." + base64(salt[16] || nonce[16] || ciphertext || tag[32])
+// Encrypt-then-MAC; tag verified constant-time before decrypting.
+
+priv fn blood_keystream(enc_key: Vec<u8>, nonce: Vec<u8>, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let counter: u64 = 0
+    while out.len() < count {
+        let material: Vec<u8> = enc_key.clone()
+        for b in nonce { material.push(b) }
+        let shift: u64 = 56
+        while shift > 0 {
+            material.push(((counter >> shift) & 255).to_u8())
+            shift -= 8
+        }
+        material.push((counter & 255).to_u8())
+        for b in std.bytes.of_str("vena1-stream") { material.push(b) }
+        for b in std.hash.blake3(material) { out.push(b) }
+        counter += 1
+    }
+    out.slice(0, count)
+}
+
+priv fn blood_tag(mac_key: Vec<u8>, salt: Vec<u8>, nonce: Vec<u8>, ciphertext: Vec<u8>) -> Vec<u8> {
+    let material: Vec<u8> = std.bytes.of_str("vena1")
+    for b in salt { material.push(b) }
+    for b in nonce { material.push(b) }
+    for b in ciphertext { material.push(b) }
+    hmac_sha256(mac_key, material)
+}
+
+priv fn constant_time_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff = diff | (a[i] ^ b[i])
+        i += 1
+    }
+    diff == 0
+}
+
+pub fn tools_encrypt_blood(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> Option<str> {
+    let keys: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 64)
+    let plain: Vec<u8> = std.bytes.of_str(plaintext)
+    let stream: Vec<u8> = blood_keystream(keys.slice(0, 32), nonce, plain.len())
+    let ciphertext: Vec<u8> = []
+    let i: u64 = 0
+    while i < plain.len() {
+        ciphertext.push(plain[i] ^ stream[i])
+        i += 1
+    }
+    let tag: Vec<u8> = blood_tag(keys.slice(32, 64), salt, nonce, ciphertext)
+    let payload: Vec<u8> = []
+    for b in salt { payload.push(b) }
+    for b in nonce { payload.push(b) }
+    for b in ciphertext { payload.push(b) }
+    for b in tag { payload.push(b) }
+    .Some("vena1.${std.enc.base64_str(payload, .Standard)}")
+}
+
+pub fn tools_decrypt_blood(password: str, payload_text: str) -> Option<str> {
+    let clean: str = payload_text.trim()
+    if !clean.starts_with("vena1.") { return .None }
+    let encoded: str = clean[6..clean.len()].clone()
+    let payload: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)? } catch { _ => return .None }
+    if payload.len() < 16 + 16 + 32 { return .None }
+    let salt: Vec<u8> = payload.slice(0, 16)
+    let nonce: Vec<u8> = payload.slice(16, 32)
+    let ciphertext: Vec<u8> = payload.slice(32, payload.len() - 32)
+    let tag: Vec<u8> = payload.slice(payload.len() - 32, payload.len())
+    let keys: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 64)
+    let expected: Vec<u8> = blood_tag(keys.slice(32, 64), salt, nonce, ciphertext)
+    if !constant_time_eq(expected, tag) { return .None }
+    let stream: Vec<u8> = blood_keystream(keys.slice(0, 32), nonce, ciphertext.len())
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < ciphertext.len() {
+        plain.push(ciphertext[i] ^ stream[i])
+        i += 1
+    }
+    try { .Some(std.bytes.to_str(plain)?) } catch { _ => .None }
+}
 
 @derive(std.Json)
-priv struct DecryptInput { ciphertext: str = "", password: str = "" }
+priv struct EncryptInput { text: str = "", password: str = "", mode: str = "standard" }
+
+@derive(std.Json)
+priv struct DecryptInput { ciphertext: str = "", password: str = "", mode: str = "" }
 
 @derive(std.Json)
 priv struct HashInput { text: str = "", key: str = "" }
@@ -126,9 +218,16 @@ priv fn tools_encrypt_api(ctx: vena.Context) -> vena.Response {
     let input = try { ctx.body_json<EncryptInput>()? } catch { _ => EncryptInput {} }
     if input.password.is_empty() { return vena.Response.error(422, "password is required") }
     let salt: Vec<u8> = tools_random(ctx, "salt", 16)
+    if input.mode == "blood" {
+        let nonce: Vec<u8> = tools_random(ctx, "nonce", 16)
+        return match tools_encrypt_blood(input.password, input.text, salt, nonce) {
+            .Some(ciphertext) => vena.Response.raw_json(200, "{\"ciphertext\":${std.json.encode<str>(ciphertext)},\"mode\":\"blood\",\"format\":\"vena1.base64(salt[16]||nonce[16]||blake3-keystream ciphertext||hmac-sha256 tag[32])\",\"kdf\":\"PBKDF2-HMAC-SHA256\",\"iterations\":${PBKDF2_ITERATIONS}}"),
+            .None => vena.Response.error(500, "encryption failed"),
+        }
+    }
     let nonce: Vec<u8> = tools_random(ctx, "nonce", 12)
     match tools_encrypt(input.password, input.text, salt, nonce) {
-        .Some(ciphertext) => vena.Response.raw_json(200, "{\"ciphertext\":${std.json.encode<str>(ciphertext)},\"format\":\"base64(salt[16]||nonce[12]||aes-256-gcm ciphertext||tag[16])\",\"kdf\":\"PBKDF2-HMAC-SHA256\",\"iterations\":${PBKDF2_ITERATIONS},\"aad\":\"${TOOLS_AAD}\"}"),
+        .Some(ciphertext) => vena.Response.raw_json(200, "{\"ciphertext\":${std.json.encode<str>(ciphertext)},\"mode\":\"standard\",\"format\":\"base64(salt[16]||nonce[12]||aes-256-gcm ciphertext||tag[16])\",\"kdf\":\"PBKDF2-HMAC-SHA256\",\"iterations\":${PBKDF2_ITERATIONS},\"aad\":\"${TOOLS_AAD}\"}"),
         .None => vena.Response.error(500, "encryption failed"),
     }
 }
@@ -136,7 +235,9 @@ priv fn tools_encrypt_api(ctx: vena.Context) -> vena.Response {
 priv fn tools_decrypt_api(ctx: vena.Context) -> vena.Response {
     let input = try { ctx.body_json<DecryptInput>()? } catch { _ => DecryptInput {} }
     if input.password.is_empty() { return vena.Response.error(422, "password is required") }
-    match tools_decrypt(input.password, input.ciphertext) {
+    let blood_mode: bool = input.mode == "blood" || (input.mode.is_empty() && input.ciphertext.trim().starts_with("vena1."))
+    let result: Option<str> = if blood_mode { tools_decrypt_blood(input.password, input.ciphertext) } else { tools_decrypt(input.password, input.ciphertext) }
+    match result {
         .Some(text) => vena.Response.raw_json(200, "{\"text\":${std.json.encode<str>(text)}}"),
         .None => vena.Response.error(400, "decryption failed: wrong password or corrupted ciphertext"),
     }
@@ -243,12 +344,14 @@ priv fn tools_page(ctx: vena.Context) -> str {
 <p class="eyebrow">Tools · powered by Vena + Blood</p>
 <h1>Encryption tools</h1>
 <p class="lede">Encrypt text with a password, hash, generate passwords, and encode — then copy compatible code for your language. Everything runs in this Vena binary.</p>
-<div class="callout"><strong>Format:</strong> <code>base64(salt[16] || nonce[12] || AES-256-GCM ciphertext || tag[16])</code>, key = PBKDF2-HMAC-SHA256(password, salt, 600,000 iterations), AAD <code>vena-tools-v1</code>. Standard primitives, so the snippets below decrypt each other's output. Blood crypto is pre-alpha and unaudited — for learning and interop, not production secrets. Text and passwords are sent to this server to compute; do not paste real secrets.</div>
+<div class="callout"><strong>Format:</strong> <code>base64(salt[16] || nonce[12] || AES-256-GCM ciphertext || tag[16])</code>, key = PBKDF2-HMAC-SHA256(password, salt, 600,000 iterations), AAD <code>vena-tools-v1</code>. Standard primitives, so the snippets below decrypt each other's output. The Blood-only <code>vena1.</code> format uses a custom pure-Blood construction (BLAKE3 keystream + HMAC tag) that only Vena/Blood can open. Blood crypto is pre-alpha and unaudited — for learning and interop, not production secrets. Text and passwords are sent to this server to compute; do not paste real secrets.</div>
 <div class="tool-grid">
 <div class="tool-card">
 <h2>Encrypt / decrypt</h2>
 <label for="enc-text">Text</label><textarea id="enc-text" placeholder="hello vena"></textarea>
 <label for="enc-pass">Password</label><input id="enc-pass" type="password" autocomplete="off">
+<label for="enc-mode">Format</label>
+<select id="enc-mode"><option value="standard">Standard AES-256-GCM (all languages)</option><option value="blood">Blood-only vena1. (Vena/Blood only, custom unaudited)</option></select>
 <div class="tool-row"><button class="button" id="btn-encrypt" type="button">Encrypt</button><button class="button ghost" id="btn-decrypt" type="button">Decrypt</button></div>
 <label>Result</label><div class="tool-out" id="enc-out" aria-live="polite">Result will appear here</div><div class="tool-row"><button class="button ghost" id="btn-enc-copy" type="button">Copy result</button><button class="button ghost" id="btn-enc-use" type="button">Use as input</button></div>
 </div>
