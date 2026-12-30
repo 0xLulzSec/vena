@@ -18,7 +18,7 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.27 (pre-alpha upstream). Workspace tests: **32/32 green**
+> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **32/32 green**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
 > example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
@@ -178,7 +178,7 @@ WebSocket client checks against the example app):
 
 ### Prerequisites
 
-- Blood 0.0.27 (`blood` on your `PATH`). Vena is developed and tested
+- Blood 0.0.28 (`blood` on your `PATH`). Vena is developed and tested
   against this version; Blood is pre-alpha, so expect API movement
   upstream.
 - A C compiler toolchain for `blood build` (Blood links native code;
@@ -1016,7 +1016,7 @@ OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
 
 ## Architecture and design rules
 
-Vena's architecture was shaped by three facts about Blood 0.0.27,
+Vena's architecture was shaped by three facts about Blood 0.0.28,
 each proven with a spike against the real checker before building on
 it:
 

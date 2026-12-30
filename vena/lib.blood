@@ -6,7 +6,7 @@ namespace vena
 // The core is transport-agnostic: Request in, Response out. A server
 // adapter feeds it real sockets.
 //
-// Design rules proven against Blood 0.0.27 ownership: stored handler
+// Design rules proven against Blood 0.0.28 ownership: stored handler
 // fns cannot capture and cannot carry ambient services, so dependencies
 // (db, sessions) travel as data inside Context, borrowed by handlers
 // and released by the framework after each request.

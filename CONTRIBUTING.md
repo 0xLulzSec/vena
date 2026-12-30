@@ -20,7 +20,7 @@ contributions, and the README's Sponsors section covers funding.
 
 ## Development setup
 
-Prerequisites: Blood 0.0.27 on your `PATH`, plus a C toolchain for
+Prerequisites: Blood 0.0.28 on your `PATH`, plus a C toolchain for
 `blood build` (the SQLite amalgamation compiles with the app).
 
 ```sh
@@ -53,7 +53,7 @@ blood map --sig 'std.sys.*'   # typed stdlib signatures
 
 ## Design rules (read before writing code)
 
-These come from Blood 0.0.27's checker and are proven, not
+These come from Blood 0.0.28's checker and are proven, not
 preferences. Fighting them wastes your time; designing with them is
 the framework's whole architecture.
 
