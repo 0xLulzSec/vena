@@ -1236,7 +1236,7 @@ verified:
 
 ## Benchmark
 
-Identical endpoints, 32 keep-alive connections, median of 3×10s (see [BENCHMARK.md](BENCHMARK.md) for method and caveats): Vena ~6,300 req/s on `GET /api/health` after the tail-latency fix (p99 ~52 ms with a threaded Python load generator on a shared VM), ~2.2–3.5× single-worker FastAPI, lower p50 and ~9× less RSS than Express (17.7 MB vs 158 MB), while Express leads raw GET throughput. The docs site in `docs/` is Vena serving its own documentation.
+Identical endpoints vs Next.js, Nuxt, SvelteKit, Laravel, Django, FastAPI, Express, Fiber, Gin and Axum, 32 keep-alive connections, median of 3×10s, on a 4-vCPU instabox machine (see [BENCHMARK.md](BENCHMARK.md) for method, VM numbers and caveats): Vena leads `GET /api/health` (232k req/s), `GET /` (222k) and `POST /api/notes` (45k), in a 2.5 MB binary with 7 ms cold start — but Axum leads the DB list endpoint (39.5k vs 33.2k) and RSS (11 vs 47 MiB). Production tuning: `ACCESS_LOG=0 DB_READERS=4`. The docs site in `docs/` is Vena serving its own documentation.
 
 ## Known limits and roadmap
 
