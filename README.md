@@ -18,11 +18,11 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **97/97 green**
+> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **103/103 green**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
 > example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
-> compiles to a **~2.0 MB native binary** including the vendored SQLite
+> compiles to a **~2.5 MB native binary** including the vendored SQLite
 > amalgamation. "Vena" is a working name (the vein that carries blood);
 > it may change before the first release.
 >
@@ -193,7 +193,7 @@ From the repository root:
 ./scripts/fetch-sqlite.sh   # once: SQLite amalgamation (public domain, checksum-verified)
 blood build example.main -o /tmp/vena-example
 PORT=3000 DB_PATH=example.db /tmp/vena-example
-# vena listening on http://0.0.0.0:3000 (8 workers)
+# vena listening on http://0.0.0.0:3000 (N workers)
 ```
 
 Then:
@@ -306,7 +306,7 @@ pub fn App.with_not_found(mut app, page)
 pub fn App.before(mut app, hook)
 pub fn App.after(mut app, hook)
 pub fn App.mount(mut app, prefix, sub_app)
-pub fn App.with_db / with_sessions / with_queue / with_db_actor(...)
+pub fn App.with_db / with_sessions / with_queue / with_db_actor / with_db_readers(...)
 pub fn App.handle(app, move request) -> Response   // transport-agnostic core
 pub fn App.close(move app)                          // releases shared handles
 ```
@@ -555,8 +555,9 @@ priv fn require_key(ctx: vena.Context) -> Option<vena.Response> {
 }
 
 // after: rewrite every response
-priv fn stamp(ctx: vena.Context, move resp: vena.Response) -> vena.Response {
-    resp.with_header("x-powered-by", "vena")
+// after-hooks mutate the response in place (no body clone per hook)
+priv fn stamp(ctx: vena.Context, mut resp: vena.Response) {
+    resp.add_header("x-powered-by", "vena")
 }
 
 app.before(require_key)
@@ -753,6 +754,10 @@ let id: i64 = ctx.sqlite_insert("notes",
     [("title", .Text(input.title.clone())), ("done", .Bool(input.done))])
 let row = ctx.sqlite_find("notes", id)
 let rows = ctx.sqlite_all("notes")
+// List endpoints: render straight to JSON in the driver (one buffer,
+// no Row materialization). Column variants carry the JSON types.
+let json: str = ctx.sqlite_list_json("notes",
+    [.Int("id"), .Text("title"), .Bool("done")])
 let done_rows = ctx.sqlite_where("notes", "done", .Bool(true))
 ctx.sqlite_update("notes", id, [("done", .Bool(true))])
 ctx.sqlite_delete("notes", id)
@@ -774,9 +779,13 @@ vena_sqlite.run_actor(requests, db)
 
 Notes:
 
-- One connection, serialized through the actor. For read-heavy apps
-  this is rarely the bottleneck (SQLite in WAL mode is fast); a
-  connection pool with reader actors is a roadmap item.
+- One connection, serialized through the actor — or a reader pool
+  for read-heavy apps: `vena_sqlite.run_pool(reads, writes, path, 2)`
+  plus `app.with_db_readers(reads.sink())`. Handlers send read ops
+  straight to the readers' shared channel (no router hop); writes
+  serialize on the writer. Page cache is capped at 512 KiB per
+  connection (`pragma cache_size=-512`); `vena_sqlite.release_memory`
+  returns it to the OS on demand.
 - Boolean columns come back as integers (`0`/`1`) from SQLite; use
   `row.int("done")` or store booleans and compare accordingly. The
   example maps them back to JSON booleans.
@@ -838,15 +847,16 @@ Worker side primitives:
 let queue = vena.queue_open()
 app.with_queue(queue.share())          // factory layer
 
-vena.queue_push(queue, "send-email", payload)
+let accepted: bool = vena.queue_push(queue, "send-email", payload)
 let job: Option<vena.Job> = vena.queue_pop(queue)   // { name, payload }
 vena.queue_len(queue)
 ```
 
 Run a worker loop in `main` (a fork that pops and processes), exactly
-like the DB actor. Delayed jobs, retries with backoff, and a scheduler
-(cron-style) are roadmap items; the store and enqueue API are the
-stable surface.
+like the DB actor. The store is bounded (10,000 jobs by default,
+`queue_open_with_capacity(n)`, 0 = unbounded): pushes past capacity
+are rejected (`false` / id 0) instead of growing memory without
+limit when no worker drains the queue.
 
 ## Realtime: SSE and WebSockets
 
@@ -905,7 +915,7 @@ and a traversal guard (`..` and `.` segments are rejected):
 ```blood
 vena_http.ServeConfig {
     port: 3000,
-    workers: 8,
+    workers: 0,   // 0 = adaptive: two workers per CPU (clamped 4..32)
     static_dir: "public",
     static_prefix: "/public/",
 }
@@ -952,7 +962,7 @@ vena — full-stack framework in pure Blood
 ```blood
 pub struct ServeConfig {
     port: u16 = 3000,
-    workers: u64 = 8,
+    workers: u64 = 0,   // 0 = adaptive: two per CPU, clamped 4..32
     static_dir: str = "",
     static_prefix: str = "/public/",
 }
@@ -1062,9 +1072,10 @@ OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
 - **HTTP/2** — `vena-http2` serves the same app over h2c
   prior-knowledge or HTTPS ALPN `h2` (CA-verified live); HTTP/1.1
   HTTPS remains `vena-tls`.
-- **Reader pools** — `vena_sqlite.run_pool(requests, path, readers)`
-  and `vena_postgres.run_pool(requests, config, readers)`: reads
-  round-robin to readers, writes to the writer; handlers unchanged.
+- **Reader pools** — `vena_sqlite.run_pool(reads, writes, path, readers)`
+  and `vena_postgres.run_pool(reads, writes, config, readers)`:
+  handlers send reads straight to the readers' shared channel
+  (`app.with_db_readers(...)`), writes to the writer; no router hop.
   Postgres also gained hostname DNS and `sslmode`
   disable/prefer/require with CA verification.
 - **Cluster** — `vena.cluster_enable(channels, "node-a")` +
@@ -1153,7 +1164,7 @@ LICENSE               MIT (SQLite amalgamation is public domain)
 ## Testing
 
 ```sh
-blood test              # whole workspace: 75 tests
+blood test              # whole workspace: 103 tests
 blood test vena         # core only
 blood test vena-http    # adapter: parsing, keep-alive rules, static guard
 blood test vena-sqlite  # driver CRUD, migrations, injection safety
@@ -1192,7 +1203,7 @@ For HTTPS in the binary itself, use `vena-tls` (TLS 1.3 via Blood's
 reverse proxy in front. Blood's TLS is pre-alpha/unaudited upstream,
 so a proxy remains the conservative production shape.
 The SQLite file (plus `-wal`/`-shm`) is your state — back it up like
-any database file. The example binary is ~2.0 MB including SQLite;
+any database file. The example binary is ~2.5 MB including SQLite;
 apps without `vena-sqlite` are ~0.5 MB.
 
 ## Security notes
@@ -1236,7 +1247,7 @@ verified:
 
 ## Benchmark
 
-Identical endpoints vs Next.js, Nuxt, SvelteKit, Laravel, Django, FastAPI, Express, Fiber, Gin and Axum, 32 keep-alive connections, median of 3×10s, on a 4-vCPU instabox machine (see [BENCHMARK.md](BENCHMARK.md) for method, VM numbers and caveats): Vena leads `GET /api/health` (232k req/s), `GET /` (222k) and `POST /api/notes` (45k), in a 2.5 MB binary with 7 ms cold start — but Axum leads the DB list endpoint (39.5k vs 33.2k) and RSS (11 vs 47 MiB). Production tuning: `ACCESS_LOG=0 DB_READERS=4`. The docs site in `docs/` is Vena serving its own documentation.
+Identical endpoints vs Next.js, Nuxt, SvelteKit, Laravel, Django, FastAPI, Express, Fiber, Gin and Axum, 32 keep-alive connections, median of 3×10s, on a 4-vCPU instabox machine (see [BENCHMARK.md](BENCHMARK.md) for method, variance and caveats): after the list/RSS tuning pass Vena leads all four endpoints — `GET /api/health` 222k req/s, `GET /` 232k, `GET /api/notes` (100-row SQLite list as JSON) 77.7k vs Axum's 42.3k, `POST /api/notes` 61k — with the lowest RSS of the set (7.5 MiB vs Axum 10.5), in a 2.5 MB binary with 7 ms cold start. Production tuning: `ACCESS_LOG=0 DB_READERS=2`, adaptive workers. The docs site in `docs/` is Vena serving its own documentation.
 
 ## Known limits and roadmap
 

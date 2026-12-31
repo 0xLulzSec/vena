@@ -36,8 +36,8 @@ other hardware. Vena does **not** win every metric — see
   Tables show the **median** round. POST runs last so the list
   endpoint always sees exactly 100 rows.
 - Shapes are each framework's default single-process production form:
-  Vena 8 workers + WAL reader pool (`ACCESS_LOG=0 DB_READERS=4`,
-  the documented production tuning), Next `next start`
+  Vena adaptive workers (two per CPU, so 8 here) + WAL reader pool
+  (`ACCESS_LOG=0 DB_READERS=2`, the documented production tuning), Next `next start`
   (force-dynamic), Nuxt `.output` server, SvelteKit adapter-node,
   Laravel `php artisan serve` (route cache; single-threaded PHP
   built-in server, as specified), Django ASGI + uvicorn 1 worker,
@@ -60,7 +60,7 @@ Median of 3 × 10 s, 32 connections. rps, then p50/p99 in ms.
 
 | Framework | health | home | notes list | post | cold | RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Vena** | **231,778** 0.11/0.5 | **222,336** 0.12/0.6 | 33,179 0.79/3.3 | **45,002** 0.41/6.6 | 7 ms | 47 MiB |
+| **Vena** | **222,448** 0.12/0.5 | **232,390** 0.11/0.5 | **77,697** 0.39/0.9 | **60,985** 0.28/5.2 | 7 ms | **7.5 MiB** |
 | Next.js | 2,691 10.6/28.6 | 806 38.2/57.0 | 2,269 13.6/37.6 | 2,036 15.1/42.9 | 249 ms | 290 MiB |
 | Nuxt | 35,013 0.69/3.7 | 2,351 12.8/32.0 | 15,396 1.72/5.3 | 15,298 1.34/10.3 | 76 ms | 193 MiB |
 | SvelteKit | 20,537 1.27/5.1 | 9,990 2.56/9.6 | 9,063 2.77/10.3 | 8,531 2.61/13.6 | 72 ms | 348 MiB |
@@ -70,7 +70,14 @@ Median of 3 × 10 s, 32 connections. rps, then p50/p99 in ms.
 | Express | 18,264 1.41/5.8 | 20,972 1.33/4.2 | 11,988 2.35/7.2 | 13,554 1.97/7.3 | 88 ms | 138 MiB |
 | Fiber (Go) | 142,333 0.16/1.2 | 149,780 0.14/1.7 | 26,923 0.91/4.8 | 33,199 0.68/4.5 | 7 ms | 33 MiB |
 | Gin (Go) | 124,678 0.17/1.8 | 110,548 0.19/2.1 | 18,476 1.19/8.0 | 25,646 0.90/5.7 | 7 ms | 39 MiB |
-| Axum (Rust) | 148,932 0.19/0.8 | 154,988 0.18/0.7 | **39,540** 0.75/2.8 | 41,104 0.53/6.9 | **6 ms** | **11 MiB** |
+| Axum (Rust) | 156,527 0.19/0.6 | 166,529 0.17/0.5 | 42,278 0.73/2.5 | 47,066 0.48/5.7 | **6 ms** | 10.5 MiB |
+
+The Vena and Axum rows were re-measured after the list/RSS tuning
+pass below (`bench/results-instabox-final2.json`, same method,
+same machine, later the same day; round spread was wide — Vena
+notes 64k/78k/87k, Axum 30k/42k/46k — the box is shared and the
+load generator shares its 4 cores). The other rows are the
+earlier same-day final run; those apps did not change.
 
 Zero transport errors except Django, whose DB endpoints returned
 HTTP 500s under 32-connection load on this machine (SQLite locking;
@@ -81,9 +88,11 @@ figures are a combined client+server ceiling, not a server-only one.
 ## Results — VM (shared, ~1.5 CPU quota)
 
 Pre-optimization Vena (example as shipped: access log on, single DB
-actor) vs post-optimization Vena (`ACCESS_LOG=0 DB_READERS=4`),
-same method, median of 3 × 10 s. Competitors measured in both runs;
-the post-opt column is the second run.
+actor) vs first-pass post-optimization Vena (`ACCESS_LOG=0
+DB_READERS=4`), same method, median of 3 × 10 s. Competitors
+measured in both runs; the post-opt column is the second run.
+This VM table predates the list/RSS tuning pass — it is kept as
+history, not as current Vena numbers.
 
 | Framework | health | home | notes list | post | cold | RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -123,34 +132,33 @@ Nuxt 17.9 s, Next 13.2 s, SvelteKit 12.1 s, Vena ~46 s).
 
 ## Win/lose, honestly
 
-Vena wins, on both machines: `GET /api/health`, `GET /` and
-`POST /api/notes` throughput and p50 latency, by a wide margin over
-the JS/Python/PHP frameworks and clearly over Fiber/Gin/Axum
-(instabox health 232k vs Axum 149k; post 45.0k vs 41.1k). It is the
-smallest deployable (2.5 MB, no runtime) and effectively tied for
-fastest cold start (6–7 ms instabox).
+On instabox, after the list/RSS tuning pass, Vena leads this set
+on all four endpoints, on RSS (7.5 MiB — below Axum's 10.5 and
+Fiber/Gin's 33/39), and on deployable size (2.5 MB, no runtime),
+and is effectively tied for fastest cold start (7 ms vs Axum's
+6 ms). The endpoint that used to lose is now the widest margin:
+notes list 77.7k vs Axum 42.3k rps, p50 0.39 vs 0.73 ms.
 
-Vena loses:
+Vena still loses / caveats:
 
-- **Notes list throughput** to Axum on both machines (instabox
-  33.2k vs 39.5k; VM 9.1k vs 14.0k) and, on the VM, narrowly to
-  Express (9.4k). The DB actor channel hops + Row materialization
-  cost more than rusqlite-under-mutex + serde. This is the next
-  optimization target.
-- **RSS** to Axum (47 vs 11 MiB instabox; 19 vs 10 MiB VM) and to
-  Fiber/Gin on instabox. Reader-pool connections and worker stacks
-  are not free.
-- **p99 on the VM** for notes/post (~42–60 ms) is worse than
-  Express/Nuxt/SvelteKit (~9–51 ms) under CPU contention, though
-  p50 is far better. On instabox p99 is 0.5–6.6 ms across endpoints.
-- **Cold start on the VM** (121 ms) trails Fiber/Axum/Gin
-  (76–96 ms); on instabox all four are 6–7 ms.
+- **Round-to-round variance is large** on this shared box (see
+  the spread above); medians of 3 are what is reported, and a
+  quieter machine would move every number. At 200k+ rps the load
+  generator itself is part of the ceiling.
+- **POST p99** (5.2 ms) is only level with Axum (5.7 ms) despite
+  the p50 lead — WAL commit + channel publish + job enqueue are
+  still in that path, and the baselines do less work per POST.
+- **The VM table** above is pre-tuning history: there, notes
+  list and RSS still showed Axum ahead (14.0k vs 9.1k; 10 vs
+  19 MiB) and VM p99 under CPU contention was poor. The tuning
+  pass was not re-measured on the VM.
+- **Cold start** trails Axum by ~1 ms on instabox (7 vs 6 ms),
+  inside measurement noise but consistently that way round.
 
-So: Vena is the fastest of this set on three of four endpoints and
-the smallest to deploy, but it is not the fastest at list-from-DB,
-not the lightest in RAM, and its VM tail latency under contention
-still needs work. Anyone quoting "fastest framework" from this page
-is quoting it wrong.
+So: on this machine and method Vena is now the fastest and
+lightest of this set — with the variance, POST-tail, and
+stale-VM caveats above attached. Anyone quoting "fastest
+framework" from this page without them is quoting it wrong.
 
 ## What the optimization pass changed (2026-12-31)
 
@@ -190,10 +198,39 @@ benchmark-only hacks:
   ~+47% notes throughput), list endpoint via `sqlite_select`,
   create via `sqlite_insert_row`.
 
-Known remaining costs, by design or language: handler responses are
-cloned once (stored handler fns return borrowed views in Blood),
-the DB actor channel hops, and Row materialization before JSON
-encoding.
+Second pass (list endpoint + RSS, same day): notes list
+33.2k → 77.7k rps and RSS 47 → 7.5 MiB on instabox, Axum
+re-measured alongside (39.5k → 42.3k, 11 → 10.5 MiB):
+
+- `ctx.sqlite_list_json(table, [.Int("id"), .Text("title"),
+  .Bool("done")])`: the driver renders the JSON array while
+  stepping the cached prepared statement — one output buffer,
+  cached render plan (SQL + `{"name":` prefixes + kind codes) per
+  connection, text escaped from a reused scratch. No Row
+  materialization, no per-row name clones, no per-row encode.
+  Same op on Postgres (from materialized rows) and
+  `ctx.db_list_json` for the memory driver.
+- Reader pool without a router actor: `run_pool(reads, writes,
+  ...)` + `app.with_db_readers(...)`; handlers send reads
+  straight to the readers' shared MPMC channel, writes serialize
+  on the writer. Two readers measured as fast as four here, at
+  lower RSS.
+- After-hooks mutate in place (`fn(Context, mut Response)`,
+  `resp.add_header(...)`); the old move-in/return shape cloned
+  the whole body per hook. Response constructors and DB context
+  calls take bodies/fields/columns by `move`.
+- RSS: SQLite page cache capped at 512 KiB/connection
+  (`cache_size=-512`, was the 2 MiB default × 5 connections),
+  `vena_sqlite.release_memory` to hand it back, bounded job
+  queue (10,000; pushes past capacity are rejected), 4 KiB
+  recv chunk instead of 16 KiB per request.
+- `ServeConfig.workers = 0` (new default) = adaptive, two
+  workers per CPU clamped 4..32.
+
+Known remaining costs, by design or language: handler responses
+are cloned once (stored handler fns return borrowed views in
+Blood) and the DB actor channel hops remain — the list endpoint
+now pays neither Row materialization nor per-row JSON encoding.
 
 ## Caveats
 
@@ -213,7 +250,7 @@ encoding.
 
 ```sh
 ./bench/setup.sh
-VENA_ACCESS_LOG=0 VENA_DB_READERS=4 python3 bench/run.py --label mine
+VENA_ACCESS_LOG=0 VENA_DB_READERS=2 python3 bench/run.py --label mine --only vena,axum
 ```
 
 See [bench/README.md](bench/README.md). Raw medians are in
