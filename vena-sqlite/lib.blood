@@ -22,9 +22,13 @@ pub shareable extern service Sqlite {
     fn column_text(stmt: u64, idx: i32) -> u64 = "sqlite3_column_text"
     fn column_bytes(stmt: u64, idx: i32) -> i32 = "sqlite3_column_bytes"
     fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset"
+    fn clear_bindings(stmt: u64) -> i32 = "sqlite3_clear_bindings"
     fn close(db: u64) -> i32 = "sqlite3_close"
     fn last_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn db_release_memory(db: u64) -> i32 = "sqlite3_db_release_memory"
     fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn strlen(ptr: u64) -> u64 = "strlen"
 }
 
 priv fn cbytes(text: str) -> Vec<u8> {
@@ -35,32 +39,15 @@ priv fn cbytes(text: str) -> Vec<u8> {
 
 priv fn read_cstr(ptr: u64, len: u64) -> str needs { Sqlite } {
     if ptr == 0 || len == 0 { return "" }
-    let buf: Vec<u8> = []
-    let i: u64 = 0
-    while i < len {
-        buf.push(0)
-        i += 1
-    }
-    let _ = Sqlite.memcpy(mut buf, ptr, len)
-    std.bytes.to_str(buf) ?? ""
+    let buf = std.bytes.Bytes.with_capacity(len)
+    buf.resize(len, 0)
+    let _ = Sqlite.memcpy(mut buf.slice_mut(0, len), ptr, len)
+    buf.into_str() ?? ""
 }
 
 priv fn read_name(ptr: u64) -> str needs { Sqlite } {
     if ptr == 0 { return "" }
-    let buf: Vec<u8> = []
-    let i: u64 = 0
-    while i < 256 {
-        buf.push(0)
-        i += 1
-    }
-    let _ = Sqlite.memcpy(mut buf, ptr, 256)
-    let out: str = ""
-    let j: u64 = 0
-    while j < 256 && buf[j] != 0 {
-        out.push(std.bytes.to_str(buf[j..j + 1]) ?? "")
-        j += 1
-    }
-    out
+    read_cstr(ptr, Sqlite.strlen(ptr))
 }
 
 priv fn open_raw(path: str, readonly: bool) -> u64 needs { Sqlite } {
@@ -72,7 +59,11 @@ priv fn open_raw(path: str, readonly: bool) -> u64 needs { Sqlite } {
         return 0
     }
     let errmsg: u64 = 0
-    let pragmas: Vec<u8> = cbytes("pragma journal_mode=WAL; pragma foreign_keys=on; pragma busy_timeout=5000;")
+    // cache_size=-512 caps the page cache at 512 KiB per
+    // connection (SQLite default is 2 MiB); with a writer + reader
+    // pool that is the difference between ~3 MiB and ~12 MiB of
+    // cache RSS, and list/insert working sets here are far smaller.
+    let pragmas: Vec<u8> = cbytes("pragma journal_mode=WAL; pragma synchronous=NORMAL; pragma foreign_keys=on; pragma busy_timeout=5000; pragma cache_size=-512;")
     let _ = Sqlite.exec(raw, pragmas, 0, 0, mut errmsg)
     if readonly {
         let ro: Vec<u8> = cbytes("pragma query_only=on")
@@ -88,6 +79,9 @@ pub fn open(path: str) -> std.sync.Shared<std.sync.Mutex<vena.SqliteConn>> needs
 pub fn exec_sql(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, sql: str) -> bool needs { Sqlite } {
     std.sync.Shared.with_mutex(db, { mut conn =>
         if conn.raw == 0 { return false }
+        // Raw SQL may change the schema; prepared statements cached
+        // against the old schema must not be reused after it.
+        finalize_stmts(mut conn)
         let errmsg: u64 = 0
         let bytes: Vec<u8> = cbytes(sql)
         Sqlite.exec(conn.raw, bytes, 0, 0, mut errmsg) == 0
@@ -118,53 +112,116 @@ priv fn bind_params(stmt: u64, params: Vec<vena.DbValue>) needs { Sqlite } {
             .Real(v) => { let _ = Sqlite.bind_double(stmt, idx, v) },
             .Bool(v) => { let _ = Sqlite.bind_int64(stmt, idx, if v { 1 } else { 0 }) },
             .Text(v) => {
-                let bytes: Vec<u8> = cbytes(v)
-                let _ = Sqlite.bind_text(stmt, idx, bytes, v.len().to_i32(), 18446744073709551615)
+                // SQLITE_TRANSIENT (-1) copies; explicit length
+                // means the borrowed text needs no NUL terminator.
+                let _ = Sqlite.bind_text(stmt, idx, v, v.len().to_i32(), 18446744073709551615)
             }
         }
         i += 1
     }
 }
 
-pub fn query(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, sql: str, params: Vec<vena.DbValue>) -> Vec<vena.Row> needs { Sqlite } {
-    std.sync.Shared.with_mutex(db, { mut conn =>
-        let out: Vec<vena.Row> = []
-        if conn.raw == 0 { return out }
-        let stmt: u64 = 0
-        let tail: u64 = 0
-        let sql_bytes: Vec<u8> = cbytes(sql)
-        if Sqlite.prepare(conn.raw, sql_bytes, -1, mut stmt, mut tail) != 0 {
-            return out
+// Finalize and drop every cached prepared statement. Caller holds
+// the connection lock (or owns the handle outright).
+priv fn finalize_stmts(mut conn: vena.SqliteConn) needs { Sqlite } {
+    for cached in conn.stmts {
+        let _ = Sqlite.finalize(cached.stmt)
+    }
+    conn.stmts = []
+    conn.json_table = ""
+    conn.json_columns = []
+    conn.json_sql = ""
+    conn.json_prefixes = []
+    conn.json_kinds = []
+}
+
+// Prepared statement for `sql`, from the per-connection cache when
+// present. Preparing is the expensive part of a small query (parse +
+// plan); an app issues a handful of distinct statements, so caching
+// them turns repeat queries into bind + step. 0 on prepare failure.
+// Index into conn.stmts, or -1 on prepare failure. Bindings are
+// cleared only when the caller is about to bind new ones.
+priv fn prepare_cached(mut conn: vena.SqliteConn, sql: str, clear_bindings: bool) -> i64 needs { Sqlite } {
+    let i: u64 = 0
+    while i < conn.stmts.len() {
+        if conn.stmts[i].sql == sql {
+            let stmt: u64 = conn.stmts[i].stmt
+            let _ = Sqlite.reset(stmt)
+            if clear_bindings { let _ = Sqlite.clear_bindings(stmt) }
+            return i.to_i64()
         }
-        bind_params(stmt, params)
-        while Sqlite.step(stmt) == 100 {
-            let row = vena.Row { fields: [] }
-            let cols: i32 = Sqlite.column_count(stmt)
-            let c: i32 = 0
-            while c < cols {
-                let name: str = read_name(Sqlite.column_name(stmt, c))
-                let kind: i32 = Sqlite.column_type(stmt, c)
-                let value: vena.DbValue = match kind {
-                    1 => .Int(Sqlite.column_int64(stmt, c)),
-                    2 => .Real(Sqlite.column_double(stmt, c)),
-                    3 => .Text(read_cstr(Sqlite.column_text(stmt, c), Sqlite.column_bytes(stmt, c).to_u64())),
-                    _ => .Null,
-                }
-                row.set(name, value)
-                c += 1
+        i += 1
+    }
+    let stmt: u64 = 0
+    let tail: u64 = 0
+    // Explicit byte length: borrowed SQL needs no NUL copy.
+    if Sqlite.prepare(conn.raw, sql, sql.len().to_i32(), mut stmt, mut tail) != 0 || stmt == 0 {
+        return -1
+    }
+    conn.stmts.push(vena.CachedStmt { sql: sql.clone(), stmt })
+    (conn.stmts.len() - 1).to_i64()
+}
+
+// Query with the connection lock already held. Column names are read
+// once per statement, not once per row.
+priv fn query_locked(mut conn: vena.SqliteConn, sql: str, params: Vec<vena.DbValue>) -> Vec<vena.Row> needs { Sqlite } {
+    let out: Vec<vena.Row> = []
+    if conn.raw == 0 { return out }
+    let at: i64 = prepare_cached(mut conn, sql, !params.is_empty())
+    if at < 0 { return out }
+    let stmt: u64 = conn.stmts[at.to_u64()].stmt
+    bind_params(stmt, params)
+    let cols: i32 = Sqlite.column_count(stmt)
+    if conn.stmts[at.to_u64()].names.is_empty() && cols > 0 {
+        let names: Vec<str> = []
+        let c: i32 = 0
+        while c < cols {
+            names.push(read_name(Sqlite.column_name(stmt, c)))
+            c += 1
+        }
+        conn.stmts[at.to_u64()].names = names
+    }
+    while Sqlite.step(stmt) == 100 {
+        let row = vena.Row { fields: [] }
+        let k: i32 = 0
+        while k < cols {
+            let kind: i32 = Sqlite.column_type(stmt, k)
+            let value: vena.DbValue = match kind {
+                1 => .Int(Sqlite.column_int64(stmt, k)),
+                2 => .Real(Sqlite.column_double(stmt, k)),
+                3 => .Text(read_cstr(Sqlite.column_text(stmt, k), Sqlite.column_bytes(stmt, k).to_u64())),
+                _ => .Null,
             }
-            out.push(row)
+            row.fields.push((conn.stmts[at.to_u64()].names[k.to_u64()].clone(), value))
+            k += 1
         }
-        let _ = Sqlite.finalize(stmt)
-        out
-    })
+        out.push(row)
+    }
+    out
+}
+
+pub fn query(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, sql: str, params: Vec<vena.DbValue>) -> Vec<vena.Row> needs { Sqlite } {
+    std.sync.Shared.with_mutex(db, { mut conn => query_locked(mut conn, sql, params) })
+}
+
+priv fn insert_locked(mut conn: vena.SqliteConn, table: str, fields: Vec<(str, vena.DbValue)>) -> i64 needs { Sqlite } {
+    let built = vena.insert_sql(table, fields)
+    let _ = query_locked(mut conn, built.0, built.1)
+    Sqlite.last_rowid(conn.raw)
 }
 
 pub fn insert(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str, fields: Vec<(str, vena.DbValue)>) -> i64 needs { Sqlite } {
-    let built = vena.insert_sql(table, fields)
-    let _ = query(db, built.0, built.1)
-    let rows: Vec<vena.Row> = query(db, "select last_insert_rowid() as id", [])
-    if rows.is_empty() { 0 } else { rows[0].int("id") }
+    std.sync.Shared.with_mutex(db, { mut conn => insert_locked(mut conn, table, fields) })
+}
+
+// Insert and read the created row back under one lock acquisition:
+// the create-then-render shape without a second round trip.
+pub fn insert_row(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str, fields: Vec<(str, vena.DbValue)>) -> Option<vena.Row> needs { Sqlite } {
+    std.sync.Shared.with_mutex(db, { mut conn =>
+        let id: i64 = insert_locked(mut conn, table, fields)
+        let rows: Vec<vena.Row> = query_locked(mut conn, "select * from ${table} where id = ?", [.Int(id)])
+        if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+    })
 }
 
 pub fn find(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str, id: i64) -> Option<vena.Row> needs { Sqlite } {
@@ -174,6 +231,82 @@ pub fn find(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str, id
 
 pub fn all(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str) -> Vec<vena.Row> needs { Sqlite } {
     query(db, "select * from ${table} order by id", [])
+}
+
+pub fn select(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str, columns: Vec<str>) -> Vec<vena.Row> needs { Sqlite } {
+    query(db, vena.select_sql(table, columns), [])
+}
+
+// List rendered straight to JSON while stepping the prepared
+// statement: one output buffer, column names from the spec, text
+// copied once into a reused scratch for escaping. No Row, no
+// per-row name clones, no JSON encode per row — the list-endpoint
+// shape (ctx.sqlite_list_json) without materializing anything the
+// response does not contain.
+priv fn list_json_locked(mut conn: vena.SqliteConn, table: str, columns: Vec<vena.JsonColumn>) -> str needs { Sqlite } {
+    if conn.raw == 0 || columns.is_empty() { return "[]" }
+    // Render plan cached on the connection: a list endpoint repeats
+    // the same table + typed columns, so the SQL text, the
+    // `{"name":` / `,"name":` prefixes and the kind codes
+    // (0 int, 1 real, 2 text, 3 bool) are built once, not per query.
+    if conn.json_table != table || conn.json_columns != columns {
+        conn.json_table = table.clone()
+        conn.json_columns = columns.clone()
+        conn.json_sql = vena.select_json_sql(table, columns)
+        conn.json_prefixes = []
+        conn.json_kinds = []
+        let c: u64 = 0
+        while c < columns.len() {
+            let prefix = std.bytes.Bytes.with_capacity(24)
+            prefix.push_str(if c == 0 { "{" } else { "," })
+            std.json.push_str(mut prefix, columns[c].name())
+            prefix.push_byte(58)
+            conn.json_prefixes.push(prefix.into_str() ?? "")
+            conn.json_kinds.push(match columns[c] { .Int(_) => 0, .Real(_) => 1, .Text(_) => 2, .Bool(_) => 3 })
+            c += 1
+        }
+    }
+    let at: i64 = prepare_cached(mut conn, conn.json_sql, false)
+    if at < 0 { return "[]" }
+    let stmt: u64 = conn.stmts[at.to_u64()].stmt
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let scratch = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(91)
+    let first_row: bool = true
+    while Sqlite.step(stmt) == 100 {
+        if !first_row { out.push_byte(44) }
+        first_row = false
+        let k: u64 = 0
+        while k < columns.len() {
+            out.push_str(conn.json_prefixes[k])
+            let idx: i32 = k.to_i32()
+            if Sqlite.column_type(stmt, idx) == 5 {
+                out.push_str("null")
+            } else if conn.json_kinds[k] == 0 {
+                out.push_i64(Sqlite.column_int64(stmt, idx))
+            } else if conn.json_kinds[k] == 3 {
+                out.push_str(if Sqlite.column_int64(stmt, idx) != 0 { "true" } else { "false" })
+            } else if conn.json_kinds[k] == 1 {
+                out.push_str(std.json.encode<f64>(Sqlite.column_double(stmt, idx)))
+            } else {
+                let len: u64 = Sqlite.column_bytes(stmt, idx).to_u64()
+                scratch.clear()
+                scratch.resize(len, 0)
+                if len > 0 {
+                    let _ = Sqlite.memcpy(mut scratch.slice_mut(0, len), Sqlite.column_text(stmt, idx), len)
+                }
+                std.json.push_str_bytes(mut out, scratch.view_of())
+            }
+            k += 1
+        }
+        out.push_byte(125)
+    }
+    out.push_byte(93)
+    out.into_str() ?? "[]"
+}
+
+pub fn list_json(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str, columns: Vec<vena.JsonColumn>) -> str needs { Sqlite } {
+    std.sync.Shared.with_mutex(db, { mut conn => list_json_locked(mut conn, table, columns) })
 }
 
 pub fn where_eq(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str, column: str, value: vena.DbValue) -> Vec<vena.Row> needs { Sqlite } {
@@ -197,8 +330,18 @@ pub fn count(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, table: str) -
     if rows.is_empty() { 0 } else { rows[0].int("n").to_u64() }
 }
 
+// Return the connection's page cache to the OS (sqlite3_db_release_
+// memory). For idle periods / memory pressure; the cache regrows on
+// demand. Prepared statements stay cached.
+pub fn release_memory(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) needs { Sqlite } {
+    std.sync.Shared.with_mutex(db, { mut conn =>
+        if conn.raw != 0 { let _ = Sqlite.db_release_memory(conn.raw) }
+    })
+}
+
 pub fn close(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) needs { Sqlite } {
     std.sync.Shared.with_mutex(db, { mut conn =>
+        finalize_stmts(mut conn)
         if conn.raw != 0 {
             let _ = Sqlite.close(conn.raw)
             conn.raw = 0
@@ -240,11 +383,19 @@ pub fn reconnect(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) -> bool n
         if conn.path.is_empty() { return false }
         let fresh: u64 = open_raw(conn.path, conn.readonly)
         if fresh == 0 { return false }
+        finalize_stmts(mut conn)
         if conn.raw != 0 { let _ = Sqlite.close(conn.raw) }
         conn.raw = fresh
         conn.reconnects += 1
         ping_raw(conn.raw)
     })
+}
+
+// Cheap liveness check: the handle exists. A handle that died
+// underneath SQLite (deleted file, I/O error) still answers queries
+// or fails them visibly; ping/ensure_healthy remain the deep check.
+pub fn handle_open(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) -> bool {
+    std.sync.Shared.with_mutex(db, { mut conn => conn.raw != 0 })
 }
 
 pub fn ensure_healthy(db: std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>) -> bool needs { Sqlite } {
@@ -267,15 +418,25 @@ pub fn run_actor(requests: std.sync.Channel<vena.DbRequest>, db: std.sync.Shared
         match move received {
             .None => running = false,
             .Some(request) => {
-                let vena.DbRequest { op, table, id, fields, column, value, reply } = move request
-                // Pool validation: a dead handle is reopened before it
-                // can serve (or silently fail) this request.
-                let healthy: bool = ensure_healthy(db)
+                let vena.DbRequest { op, table, id, fields, column, value, columns, json_columns, reply } = move request
+                // Pool validation: a closed/failed handle is reopened
+                // before it can serve (or silently fail) this request.
+                // The fast path is a handle check under the lock; the
+                // full ping round trip runs only when the handle is
+                // gone (and for an explicit "ping" op).
+                let healthy: bool = if op != "ping" && handle_open(db) {
+                    true
+                } else {
+                    ensure_healthy(db)
+                }
                 let reply_value: vena.DbReply = match op {
                     "ping" => vena.DbReply { id: 0, rows: [], ok: healthy, count: reconnect_count(db) },
                     "insert" => vena.DbReply { id: insert(db, table, fields), rows: [], ok: true, count: 0 },
                     "find" => vena.DbReply { id, rows: match find(db, table, id) { .Some(row) => [row], .None => [] }, ok: true, count: 0 },
                     "all" => vena.DbReply { id: 0, rows: all(db, table), ok: true, count: 0 },
+                    "select" => vena.DbReply { id: 0, rows: select(db, table, columns), ok: true, count: 0 },
+                    "list_json" => vena.DbReply { id: 0, rows: [], ok: true, count: 0, json: list_json(db, table, json_columns) },
+                    "insert_row" => vena.DbReply { id: 0, rows: match insert_row(db, table, fields) { .Some(row) => [row], .None => [] }, ok: true, count: 0 },
                     "where" => vena.DbReply { id: 0, rows: where_eq(db, table, column, value), ok: true, count: 0 },
                     "update" => vena.DbReply { id, rows: [], ok: update(db, table, id, fields), count: 0 },
                     "delete" => vena.DbReply { id, rows: [], ok: delete(db, table, id), count: 0 },
@@ -292,40 +453,34 @@ pub fn run_actor(requests: std.sync.Channel<vena.DbRequest>, db: std.sync.Shared
 // ---- reader pool: one writer actor + N reader actors ----
 //
 // WAL mode lets readers run concurrently with the single writer.
-// run_pool owns the routing loop: read ops (find/all/where/count)
-// round-robin across reader connections, write ops (insert/update/
-// delete and anything unknown) serialize on the writer. Handlers see
-// the same DbRequest channel as run_actor; nothing else changes.
+// There is no router actor: handlers send read ops straight to the
+// readers' shared channel (app.with_db_readers) and writes to the
+// writer's (app.with_db_actor) — vena.is_read_op decides in
+// Context.db_call, and every reader actor receives from the one
+// MPMC channel, so whichever reader is free takes the next read.
 //
-//   let requests = Channel.new<DbRequest>(128)
+//   let reads = Channel.new<DbRequest>(128)
+//   let writes = Channel.new<DbRequest>(128)
+//   app.with_db_actor(writes.sink())
+//   app.with_db_readers(reads.sink())
 //   scope {
-//       let pool = fork { vena_sqlite.run_pool(requests, "app.db", 4) }
+//       let pool = fork { vena_sqlite.run_pool(reads, writes, "app.db", 4) }
 //       ... serve ...
-//       Channel.close(requests); pool.join_ok()
+//       Channel.close(reads); Channel.close(writes); pool.join_ok()
 //   }
 //
 // Needs std.tasks.Tasks (PoolTasks at the root) plus Sqlite.
 // Readers open with query_only=on, so a misrouted write fails in
 // SQLite instead of corrupting the read path. ":memory:" cannot be
 // pooled (each connection would see its own database); readers=0
-// degrades to a single writer actor.
+// serves reads from the writer connection under its lock.
 
 pub fn is_read_op(op: str) -> bool {
-    op == "find" || op == "all" || op == "where" || op == "count"
+    vena.is_read_op(op)
 }
 
 pub fn open_readonly(path: str) -> std.sync.Shared<std.sync.Mutex<vena.SqliteConn>> needs { Sqlite } {
     std.sync.Shared.new_mutex(vena.SqliteConn { raw: open_raw(path, true), path: path.clone(), readonly: true })
-}
-
-priv fn forward(sink: std.sync.Sink<vena.DbRequest>, move request: vena.DbRequest) {
-    let shared = std.sync.Sink.share(sink)
-    match shared.send(move request) {
-        .Ok(_) => (),
-        .Err(.Full { item }) => reject(move item),
-        .Err(.Closed { item }) => reject(move item),
-    }
-    std.sync.Sink.release(move shared)
 }
 
 priv fn reject(move request: vena.DbRequest) {
@@ -334,59 +489,37 @@ priv fn reject(move request: vena.DbRequest) {
     std.sync.Sink.release(move reply)
 }
 
-pub fn run_pool(requests: std.sync.Channel<vena.DbRequest>, path: str, readers: u64) needs { Sqlite, std.tasks.Tasks } {
+pub fn run_pool(reads: std.sync.Channel<vena.DbRequest>, writes: std.sync.Channel<vena.DbRequest>, path: str, readers: u64) needs { Sqlite, std.tasks.Tasks } {
     let writer_db = open(path)
-    let writer_channel = std.sync.Channel.new<vena.DbRequest>(128)
-    let writer_sink = writer_channel.sink()
-    let reader_sinks: Vec<std.sync.Sink<vena.DbRequest>> = []
-    let reader_channels: Vec<std.sync.Channel<vena.DbRequest>> = []
     let reader_dbs: Vec<std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>> = []
     let setup: u64 = 0
     while setup < readers {
-        let reader_channel = std.sync.Channel.new<vena.DbRequest>(128)
-        reader_sinks.push(reader_channel.sink())
-        reader_channels.push(move reader_channel)
         reader_dbs.push(open_readonly(path))
         setup += 1
     }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        tasks.push(fork { run_actor(writer_channel, writer_db) })
+        tasks.push(fork { run_actor(writes, writer_db) })
+        if readers == 0 {
+            // No reader connections: reads share the writer
+            // connection, serialized by its mutex.
+            tasks.push(fork {
+                let shared_writer = writer_db.share()
+                run_actor(reads, shared_writer)
+                std.sync.Shared.release_mutex(move shared_writer)
+            })
+        }
         let i: u64 = 0
         while i < readers {
-            tasks.push(fork { run_actor(reader_channels[i], reader_dbs[i]) })
+            tasks.push(fork { run_actor(reads, reader_dbs[i]) })
             i += 1
-        }
-        let next_reader: u64 = 0
-        let running: bool = true
-        while running {
-            let received: Option<vena.DbRequest> = try { .Some(requests.recv()?) } catch { _ => .None }
-            match move received {
-                .None => running = false,
-                .Some(request) => {
-                    if is_read_op(request.op) && !reader_sinks.is_empty() {
-                        let sink = reader_sinks[next_reader % reader_sinks.len()]
-                        next_reader += 1
-                        forward(sink, move request)
-                    } else {
-                        forward(writer_sink, move request)
-                    }
-                }
-            }
-        }
-        // Releasing every sink closes the actor channels once drained.
-        std.sync.Sink.release(move writer_sink)
-        for sink in move reader_sinks {
-            std.sync.Sink.release(move sink)
         }
         for task in move tasks {
             task.join_ok()
         }
     }
-    std.sync.Channel.close_drain(move writer_channel, { move request => reject(move request) })
-    for channel in move reader_channels {
-        std.sync.Channel.close_drain(move channel, { move request => reject(move request) })
-    }
+    // reads/writes belong to the caller, which close_drains them
+    // after joining the pool.
     close(writer_db)
     std.sync.Shared.release_mutex(move writer_db)
     for db in move reader_dbs {

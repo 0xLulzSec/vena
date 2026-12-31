@@ -12,7 +12,12 @@ namespace vena_http
 
 pub struct ServeConfig {
     port: u16 = 3000,
-    workers: u64 = 8,
+    // 0 = adaptive: two workers per CPU (clamped 4..32). Workers
+    // block on sockets and DB-actor replies, so the pool needs
+    // more concurrency slots than cores; past ~2x, extra workers
+    // mostly cost stacks and allocator arenas. Raise it explicitly
+    // for handlers that block on slow downstream calls.
+    workers: u64 = 0,
     static_dir: str = "",
     static_prefix: str = "/public/",
     // One stderr line per request. Turn off under load: the write is
@@ -23,6 +28,11 @@ pub struct ServeConfig {
     // Cap on concurrent long-lived SSE streams; excess streams get
     // 503 instead of queueing unboundedly. 0 = 1024.
     sse_max_conns: u64 = 1024,
+    // gzip text/JSON bodies of at least 512 bytes when the client
+    // sends Accept-Encoding: gzip (level 1: most of the saving for
+    // a fraction of the CPU). Smaller bodies stay identity — the
+    // framing overhead and CPU are not worth it there.
+    gzip: bool = true,
 }
 
 // One accepted connection plus its keep-alive state. Workers hand
@@ -79,41 +89,153 @@ pub fn split_head(raw: str) -> Option<(str, str)> {
     .Some((head, body))
 }
 
+// --- In-place head scanning -------------------------------------------
+// The request head is scanned by byte ranges over the receive buffer;
+// only values that outlive the parse (target, header names/values,
+// body) are cloned out. No line splitting, no per-line allocation.
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// text[start..end] equals the (already lowercase) needle, ASCII
+// case-insensitively.
+priv fn range_eq_ignore_case(text: str, start: u64, end: u64, lower: str) -> bool {
+    if end - start != lower.len() { return false }
+    let i: u64 = 0
+    while i < lower.len() {
+        if lower_byte(text.byte(start + i)) != lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn range_contains_ignore_case(text: str, start: u64, end: u64, lower: str) -> bool {
+    if lower.is_empty() { return true }
+    if end - start < lower.len() { return false }
+    let at: u64 = start
+    while at + lower.len() <= end {
+        if range_eq_ignore_case(text, at, at + lower.len(), lower) { return true }
+        at += 1
+    }
+    false
+}
+
+// Shrink [start, end) past spaces and tabs on both sides.
+priv fn trim_range(text: str, start: u64, end: u64) -> (u64, u64) {
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi && (text.byte(lo) == 32 || text.byte(lo) == 9) { lo += 1 }
+    while hi > lo && (text.byte(hi - 1) == 32 || text.byte(hi - 1) == 9) { hi -= 1 }
+    (lo, hi)
+}
+
+// Index of the CR (or LF) ending the line that starts at `start`,
+// or `limit` when the line runs to the end of the head.
+priv fn line_end(text: str, start: u64, limit: u64) -> u64 {
+    let i: u64 = start
+    while i < limit {
+        let b: u8 = text.byte(i)
+        if b == 13 || b == 10 { return i }
+        i += 1
+    }
+    limit
+}
+
+// Start of the line after the one ending at `end` (skips CRLF / LF).
+priv fn next_line(text: str, end: u64, limit: u64) -> u64 {
+    let i: u64 = end
+    while i < limit && (text.byte(i) == 13 || text.byte(i) == 10) { i += 1 }
+    i
+}
+
+priv fn parse_u64_range(text: str, start: u64, end: u64) -> u64 {
+    let value: u64 = 0
+    let i: u64 = start
+    while i < end {
+        let b: u8 = text.byte(i)
+        if b < 48 || b > 57 { return value }
+        value = value * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    value
+}
+
 pub fn content_length(head: str) -> u64 {
-    for line in head.split("\r\n") {
-        let kv = line.split(":")
-        if kv.len() >= 2 && std.text.eq_ignore_ascii_case(kv[0].trim(), "content-length") {
-            return std.num.parse_u64(kv[1].trim()) ?? 0
+    content_length_range(head, head.len())
+}
+
+priv fn content_length_range(raw: str, head_len: u64) -> u64 {
+    // Header lines only: skip the request line.
+    let pos: u64 = next_line(raw, line_end(raw, 0, head_len), head_len)
+    while pos < head_len {
+        let end: u64 = line_end(raw, pos, head_len)
+        let colon: u64 = pos
+        while colon < end && raw.byte(colon) != 58 { colon += 1 }
+        if colon < end {
+            let name = trim_range(raw, pos, colon)
+            if range_eq_ignore_case(raw, name.0, name.1, "content-length") {
+                let value = trim_range(raw, colon + 1, end)
+                return parse_u64_range(raw, value.0, value.1)
+            }
         }
+        pos = next_line(raw, end, head_len)
     }
     0
 }
 
-pub fn parse_request(raw: str) -> Option<vena.Request> {
-    let parts = split_head(raw) ?? return .None
-    parse_head_body(parts.0, parts.1)
+priv fn range_eq(text: str, start: u64, end: u64, exact: str) -> bool {
+    if end - start != exact.len() { return false }
+    let i: u64 = 0
+    while i < exact.len() {
+        if text.byte(start + i) != exact.byte(i) { return false }
+        i += 1
+    }
+    true
 }
 
-priv fn parse_head_body(head: str, body: str) -> Option<vena.Request> {
-    let lines = head.split("\r\n")
-    if lines.len() == 0 { return .None }
-    let first = lines[0].split(" ")
-    if first.len() < 2 { return .None }
-    let method = parse_method(first[0]) ?? return .None
-    let req = vena.Request.new(method, first[1])
-    if first.len() >= 3 && first[2].starts_with("HTTP/") {
-        req.http_version = first[2][5..first[2].len()].clone()
+// Methods are case-sensitive (RFC 9110); same set as parse_method.
+priv fn method_from_range(raw: str, start: u64, end: u64) -> Option<vena.Method> {
+    if range_eq(raw, start, end, "GET") { return .Some(.Get) }
+    if range_eq(raw, start, end, "POST") { return .Some(.Post) }
+    if range_eq(raw, start, end, "PUT") { return .Some(.Put) }
+    if range_eq(raw, start, end, "PATCH") { return .Some(.Patch) }
+    if range_eq(raw, start, end, "DELETE") { return .Some(.Delete) }
+    if range_eq(raw, start, end, "HEAD") { return .Some(.Head) }
+    if range_eq(raw, start, end, "OPTIONS") { return .Some(.Options) }
+    .None
+}
+
+pub fn parse_request(raw: str) -> Option<vena.Request> {
+    let at = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    parse_head(raw, at, raw[at + 4..raw.len()].clone())
+}
+
+// Parse the head in raw[0..head_len]; `body` is already owned.
+priv fn parse_head(raw: str, head_len: u64, body: str) -> Option<vena.Request> {
+    let first_end: u64 = line_end(raw, 0, head_len)
+    let sp1: u64 = 0
+    while sp1 < first_end && raw.byte(sp1) != 32 { sp1 += 1 }
+    if sp1 >= first_end { return .None }
+    let method = method_from_range(raw, 0, sp1) ?? return .None
+    let target_start: u64 = sp1 + 1
+    let sp2: u64 = target_start
+    while sp2 < first_end && raw.byte(sp2) != 32 { sp2 += 1 }
+    let req = vena.Request.new(method, raw[target_start..sp2].clone())
+    if sp2 + 6 < first_end && range_eq_ignore_case(raw, sp2 + 1, sp2 + 6, "http/") {
+        req.http_version = raw[sp2 + 6..first_end].clone()
     }
-    let i: u64 = 1
-    while i < lines.len() {
-        let line: str = lines[i].clone()
-        let at = try { line.find(":")? } catch { _ => line.len() }
-        if at < line.len() {
-            let name: str = line[0..at].trim().clone()
-            let value: str = line[at + 1..line.len()].trim().clone()
-            req.headers.push((name, value))
+    let pos: u64 = next_line(raw, first_end, head_len)
+    while pos < head_len {
+        let end: u64 = line_end(raw, pos, head_len)
+        let colon: u64 = pos
+        while colon < end && raw.byte(colon) != 58 { colon += 1 }
+        if colon < end {
+            let name = trim_range(raw, pos, colon)
+            let value = trim_range(raw, colon + 1, end)
+            req.headers.push((raw[name.0..name.1].clone(), raw[value.0..value.1].clone()))
         }
-        i += 1
+        pos = next_line(raw, end, head_len)
     }
     req.body = body.clone()
     .Some(req)
@@ -122,38 +244,54 @@ priv fn parse_head_body(head: str, body: str) -> Option<vena.Request> {
 // Extract one complete request from a keep-alive buffer, returning the
 // leftover bytes (pipelining) alongside it.
 pub fn split_request(raw: str) -> Option<(vena.Request, str)> {
-    let parts = split_head(raw) ?? return .None
-    let need: u64 = content_length(parts.0)
-    if parts.1.len() < need { return .None }
-    let body: str = parts.1[0..need].clone()
-    let rest: str = parts.1[need..parts.1.len()].clone()
-    let req = parse_head_body(parts.0, body) ?? return .None
+    let at = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    let need: u64 = content_length_range(raw, at)
+    if raw.len() < at + 4 + need { return .None }
+    let body: str = raw[at + 4..at + 4 + need].clone()
+    let rest: str = raw[at + 4 + need..raw.len()].clone()
+    let req = parse_head(raw, at, body) ?? return .None
     .Some((req, rest))
 }
 
 pub fn wants_close(req: vena.Request) -> bool {
     for pair in req.headers {
         if std.text.eq_ignore_ascii_case(pair.0, "connection") {
-            if std.text.eq_ignore_ascii_case(pair.1.trim(), "close") { return true }
-            if std.text.eq_ignore_ascii_case(pair.1.trim(), "keep-alive") { return false }
+            let value = trim_range(pair.1, 0, pair.1.len())
+            if range_eq_ignore_case(pair.1, value.0, value.1, "close") { return true }
+            if range_eq_ignore_case(pair.1, value.0, value.1, "keep-alive") { return false }
         }
     }
     req.http_version == "1.0"
 }
 
 pub fn render_head(resp: vena.Response, keep_alive: bool) -> str {
-    let out: str = "HTTP/1.1 ${resp.status} ${reason(resp.status)}\r\n"
-    out.push("content-type: ${resp.content_type}\r\n")
-    out.push("content-length: ${resp.body_len()}\r\n")
+    render_head_bytes(resp, keep_alive).to_str() ?? ""
+}
+
+// Head built in one Bytes buffer: no interpolation temporaries.
+priv fn render_head_bytes(resp: vena.Response, keep_alive: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 + resp.body_len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_str(" ")
+    out.push_str(reason(resp.status))
+    out.push_str("\r\ncontent-type: ")
+    out.push_str(resp.content_type)
+    out.push_str("\r\ncontent-length: ")
+    out.push_u64(resp.body_len())
+    out.push_str("\r\n")
     for pair in resp.headers {
-        out.push("${pair.0}: ${pair.1}\r\n")
+        out.push_str(pair.0)
+        out.push_str(": ")
+        out.push_str(pair.1)
+        out.push_str("\r\n")
     }
     if keep_alive {
-        out.push("connection: keep-alive\r\n")
+        out.push_str("connection: keep-alive\r\n")
     } else {
-        out.push("connection: close\r\n")
+        out.push_str("connection: close\r\n")
     }
-    out.push("\r\n")
+    out.push_str("\r\n")
     out
 }
 
@@ -202,7 +340,12 @@ priv fn serve_static(config: ServeConfig, req: vena.Request) -> Option<vena.Resp
 pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let listener = std.os.tcp_listen(0, config.port, 128)?
     defer std.os.close_quiet(move listener)
-    let workers: u64 = if config.workers == 0 { 1 } else { config.workers }
+    let workers: u64 = if config.workers == 0 {
+        let cpus: u64 = std.os.cpu_count() * 2
+        if cpus < 4 { 4 } else if cpus > 32 { 32 } else { cpus }
+    } else {
+        config.workers
+    }
     // Room for reconnect bursts: connections beyond the cap are
     // refused at accept time, so keep the cap well above workers.
     let queue_cap: u64 = if workers * 64 < 256 { 256 } else { workers * 64 }
@@ -294,7 +437,13 @@ priv fn handle_conn(app: vena.App, config: ServeConfig, queue: std.sync.Channel<
     // connection back and return to the queue. Poll returns
     // immediately when data is ready, so loaded connections pay
     // one syscall, not the timeout.
-    if fair && split_request(buffer) is .None && !wait_readable(conn, 10) {
+    // While other connections are queued, wait at most 1 ms for this
+    // one to produce a request before handing the worker on; a longer
+    // wait here is exactly the tail latency queued connections feel.
+    // With an empty queue the worker has nothing better to do, so it
+    // may wait the full 10 ms instead of spinning through the queue.
+    let wait_ms: i32 = if queue.len() > 0 { 1 } else { 10 }
+    if fair && buffer.is_empty() && !wait_readable(conn, wait_ms) {
         let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
         match move requeue(queue, move back) {
             .Some(state) => handle_conn(app, config, queue, sse_queue, fair, move state),
@@ -334,7 +483,13 @@ priv fn handle_conn(app: vena.App, config: ServeConfig, queue: std.sync.Channel<
     let close_after: bool = wants_close(req)
     let head_only: bool = req.method == .Head
     let accept_sse: bool = req.method == .Get && accepts_sse(req)
-    let resp: vena.Response = dispatch(app, config, move req)
+    let accept_gzip: bool = config.gzip && accepts_gzip(req)
+    let dispatched: vena.Response = dispatch(app, config, move req)
+    let resp: vena.Response = if accept_gzip && !head_only {
+        maybe_gzip(dispatched)
+    } else {
+        dispatched
+    }
     if accept_sse && resp.status == 200 && resp.content_type.starts_with("text/event-stream") {
         // EventSource client on a batch-SSE handler with no topic:
         // keep the stream open (initial batch + heartbeats; add
@@ -400,7 +555,7 @@ priv fn requeue(queue: std.sync.Channel<ConnState>, move state: ConnState) -> Op
 priv fn dispatch(app: vena.App, config: ServeConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs, std.sys.Clock } {
     if req.method == .Get || req.method == .Head {
         let static_resp = serve_static(config, req)
-        if static_resp is .Some(resp) { return resp.clone() }
+        if static_resp is .Some(resp) { return move resp }
     }
     if req.method == .Head {
         req.method = .Get
@@ -412,10 +567,13 @@ priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<vena.Request> n
     while buffer.len() < 1048576 {
         let split = split_request(buffer)
         if split is .Some(parts) {
-            buffer = parts.1.clone()
-            return .Some(parts.0.clone())
+            let (req, rest) = move parts
+            buffer = move rest
+            return .Some(move req)
         }
-        let chunk = std.bytes.Bytes.with_capacity(16384)
+        // 4 KiB covers a request head + small body in one recv;
+        // larger bodies loop. (Was 16 KiB allocated per request.)
+        let chunk = std.bytes.Bytes.with_capacity(4096)
         let n = std.sys.Net.recv(conn, mut chunk)?
         if n == 0 {
             if buffer.is_empty() { return .None }
@@ -431,26 +589,26 @@ priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<vena.Request> n
 priv fn write_response(conn: std.os.Fd, resp: vena.Response, keep_alive: bool, head_only: bool) -> bool needs { std.os.Libc } {
     // Head and body in ONE write: two small writes trip Nagle +
     // delayed ACK and stall the body ~40 ms on a share of requests.
-    if head_only {
-        let head: str = render_head(resp, keep_alive)
-        let _ = try { std.os.write_all(conn, std.bytes.of_str(head))? } catch { _ => return false }
-        return true
-    }
-    if resp.bytes.len() > 0 {
-        let out: Vec<u8> = std.bytes.of_str(render_head(resp, keep_alive))
-        for byte in resp.bytes {
-            out.push(byte)
+    let out = render_head_bytes(resp, keep_alive)
+    if !head_only {
+        if resp.bytes.len() > 0 {
+            out.push_bytes(resp.bytes)
+        } else {
+            out.push_str(resp.body)
         }
-        let _ = try { std.os.write_all(conn, out)? } catch { _ => return false }
-    } else {
-        let _ = try { std.os.write_all(conn, std.bytes.of_str(render_response(resp, keep_alive)))? } catch { _ => return false }
     }
+    let _ = try { std.os.write_all(conn, out.into_vec())? } catch { _ => return false }
     true
 }
 
 pub fn is_ws_upgrade(req: vena.Request) -> bool {
-    let upgrade: str = req_header(req, "upgrade") ?? ""
-    std.text.eq_ignore_ascii_case(upgrade.trim(), "websocket")
+    for pair in req.headers {
+        if std.text.eq_ignore_ascii_case(pair.0, "upgrade") {
+            let value = trim_range(pair.1, 0, pair.1.len())
+            return range_eq_ignore_case(pair.1, value.0, value.1, "websocket")
+        }
+    }
+    false
 }
 
 pub fn req_header(req: vena.Request, name: str) -> Option<str> {
@@ -475,10 +633,45 @@ pub fn ws_upgrade_head(key: str) -> str {
     "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n"
 }
 
+pub fn accepts_gzip(req: vena.Request) -> bool {
+    for pair in req.headers {
+        if std.text.eq_ignore_ascii_case(pair.0, "accept-encoding") {
+            return range_contains_ignore_case(pair.1, 0, pair.1.len(), "gzip")
+        }
+    }
+    false
+}
+
+priv fn compressible(content_type: str) -> bool {
+    content_type.starts_with("text/") || content_type.starts_with("application/json")
+        || content_type.starts_with("application/javascript") || content_type.starts_with("image/svg")
+}
+
+// Compress a response body when it is large and compressible enough
+// to be worth it; identity otherwise (including when gzip would not
+// actually shrink the body). Pure: unit-tested without sockets.
+pub fn maybe_gzip(move resp: vena.Response) -> vena.Response {
+    if resp.bytes.len() > 0 || resp.body.len() < 512 { return move resp }
+    if !compressible(resp.content_type) { return move resp }
+    for pair in resp.headers {
+        if std.text.eq_ignore_ascii_case(pair.0, "content-encoding") { return move resp }
+    }
+    let compressed: Vec<u8> = std.compress.gzip.compress_level(std.bytes.of_str(resp.body), 1)
+    if compressed.len() >= resp.body.len() { return move resp }
+    let out = vena.Response.bytes(resp.status, resp.content_type, compressed)
+    out.headers = resp.headers.clone()
+    let with_encoding = out.with_header("content-encoding", "gzip")
+    with_encoding.with_header("vary", "accept-encoding")
+}
+
 // EventSource clients send Accept: text/event-stream.
 pub fn accepts_sse(req: vena.Request) -> bool {
-    let accept: str = req_header(req, "accept") ?? ""
-    accept.lower().contains("text/event-stream")
+    for pair in req.headers {
+        if std.text.eq_ignore_ascii_case(pair.0, "accept") {
+            return range_contains_ignore_case(pair.1, 0, pair.1.len(), "text/event-stream")
+        }
+    }
+    false
 }
 
 // Topic a GET request wants streamed, if any. Resolution order:

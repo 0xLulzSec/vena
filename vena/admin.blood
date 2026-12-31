@@ -178,12 +178,12 @@ priv fn admin_find(c: Context, table: str, id: i64) -> Option<Row> {
     if c.db is .Some(_) { c.db_find(table, id) } else { c.sqlite_find(table, id) }
 }
 
-priv fn admin_insert(c: Context, table: str, fields: Vec<(str, DbValue)>) -> i64 {
-    if c.db is .Some(_) { c.db_insert(table, fields) } else { c.sqlite_insert(table, fields) }
+priv fn admin_insert(c: Context, table: str, move fields: Vec<(str, DbValue)>) -> i64 {
+    if c.db is .Some(_) { c.db_insert(table, move fields) } else { c.sqlite_insert(table, move fields) }
 }
 
-priv fn admin_update_row(c: Context, table: str, id: i64, fields: Vec<(str, DbValue)>) -> bool {
-    if c.db is .Some(_) { c.db_update(table, id, fields) } else { c.sqlite_update(table, id, fields) }
+priv fn admin_update_row(c: Context, table: str, id: i64, move fields: Vec<(str, DbValue)>) -> bool {
+    if c.db is .Some(_) { c.db_update(table, id, move fields) } else { c.sqlite_update(table, id, move fields) }
 }
 
 priv fn admin_delete_row(c: Context, table: str, id: i64) -> bool {

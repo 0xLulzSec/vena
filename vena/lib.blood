@@ -36,6 +36,11 @@ pub struct Request {
 }
 
 pub fn Request.new(method: Method, target: str) -> Request {
+    // Fast path: no query string (the common case) — the target is
+    // the path, moved in without splitting or cloning.
+    if !target.contains("?") {
+        return Request { method, path: target.clone(), query: [], headers: [], body: "", http_version: "1.1" }
+    }
     let parts = target.split("?")
     let path: str = if parts.len() > 0 { parts[0].clone() } else { "/".clone() }
     let query: Vec<(str, str)> = []
@@ -66,6 +71,9 @@ pub struct Context {
     sessions: Option<std.sync.Shared<std.sync.Mutex<SessionStore>>> = .None,
     queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = .None,
     db_actor: Option<std.sync.Sink<DbRequest>> = .None,
+    // Reader-pool sink: read ops go here when wired (see
+    // App.with_db_readers), writes keep serializing on db_actor.
+    db_readers: Option<std.sync.Sink<DbRequest>> = .None,
     channels: Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> = .None,
     admin: Option<AdminConfig> = .None,
     security: Option<std.sync.Shared<std.sync.Mutex<SecurityStore>>> = .None,
@@ -74,7 +82,7 @@ pub struct Context {
 }
 
 priv fn close_ctx(move ctx: Context) {
-    let Context { request, params, db, sessions, queue, db_actor, channels, admin, security, now } = move ctx
+    let Context { request, params, db, sessions, queue, db_actor, db_readers, channels, admin, security, now } = move ctx
     let _ = now
     let _ = admin
     match move db {
@@ -90,6 +98,10 @@ priv fn close_ctx(move ctx: Context) {
         .None => (),
     }
     match move db_actor {
+        .Some(sink) => std.sync.Sink.release(move sink),
+        .None => (),
+    }
+    match move db_readers {
         .Some(sink) => std.sync.Sink.release(move sink),
         .None => (),
     }
@@ -143,24 +155,26 @@ pub struct Response {
     bytes: Vec<u8> = [],
 }
 
-pub fn Response.bytes(status: u16, content_type: str, bytes: Vec<u8>) -> Response {
-    Response { status, content_type: content_type.clone(), headers: [], body: "", bytes: bytes.clone() }
+// Constructors take the body by move: a handler that just built a
+// 4.5 KB JSON string should not pay to clone it into the response.
+pub fn Response.bytes(status: u16, move content_type: str, move bytes: Vec<u8>) -> Response {
+    Response { status, content_type: move content_type, headers: [], body: "", bytes: move bytes }
 }
 
 pub fn Response.body_len(r: Response) -> u64 {
     if r.bytes.len() > 0 { r.bytes.len() } else { r.body.len() }
 }
 
-pub fn Response.text(status: u16, body: str) -> Response {
-    Response { status, content_type: "text/plain; charset=utf-8", headers: [], body: body.clone(), bytes: [] }
+pub fn Response.text(status: u16, move body: str) -> Response {
+    Response { status, content_type: "text/plain; charset=utf-8", headers: [], body: move body, bytes: [] }
 }
 
-pub fn Response.html(status: u16, body: str) -> Response {
-    Response { status, content_type: "text/html; charset=utf-8", headers: [], body: body.clone(), bytes: [] }
+pub fn Response.html(status: u16, move body: str) -> Response {
+    Response { status, content_type: "text/html; charset=utf-8", headers: [], body: move body, bytes: [] }
 }
 
-pub fn Response.raw_json(status: u16, body: str) -> Response {
-    Response { status, content_type: "application/json", headers: [], body: body.clone(), bytes: [] }
+pub fn Response.raw_json(status: u16, move body: str) -> Response {
+    Response { status, content_type: "application/json", headers: [], body: move body, bytes: [] }
 }
 
 pub fn json<T: std.Json>(status: u16, value: T) -> Response {
@@ -169,16 +183,25 @@ pub fn json<T: std.Json>(status: u16, value: T) -> Response {
 
 pub fn Response.error(status: u16, message: str) -> Response {
     let body: str = "{\"error\":${std.json.encode<str>(message)}}"
-    Response.raw_json(status, body)
+    Response.raw_json(status, move body)
 }
 
-pub fn Response.redirect(location: str) -> Response {
+pub fn Response.redirect(move location: str) -> Response {
     let resp = Response.text(307, "")
-    resp.with_header("Location", location)
+    resp.with_header("Location", move location)
 }
 
-pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
-    r.headers.push((name.clone(), value.clone()))
+// In-place header append (after-hooks, middleware): no body clone.
+pub fn Response.add_header(mut r: Response, move name: str, move value: str) {
+    if r.headers.is_empty() { r.headers.reserve(4) }
+    r.headers.push((move name, move value))
+}
+
+pub fn Response.with_header(move r: Response, move name: str, move value: str) -> Response {
+    // Most responses collect a handful of headers from hooks; reserve
+    // once instead of growing the Vec through 1, 2, 4.
+    if r.headers.is_empty() { r.headers.reserve(4) }
+    r.headers.push((move name, move value))
     move r
 }
 
@@ -235,13 +258,17 @@ pub struct App {
     sse_routes: Vec<SseRoute> = [],
     live_routes: Vec<LiveRoute> = [],
     befores: Vec<fn(Context) -> Option<Response>> = [],
-    afters: Vec<fn(Context, move Response) -> Response> = [],
+    // After-hooks mutate the response in place: a stored fn
+    // returning Response hands back a view, so the old
+    // move-in/return shape cloned the whole body per hook.
+    afters: Vec<fn(Context, mut Response)> = [],
     layout: Option<fn(Context, move str) -> str> = .None,
     not_found_page: Option<fn(Context) -> str> = .None,
     db: Option<std.sync.Shared<std.sync.Mutex<MemoryDb>>> = .None,
     sessions: Option<std.sync.Shared<std.sync.Mutex<SessionStore>>> = .None,
     queue: Option<std.sync.Shared<std.sync.Mutex<QueueStore>>> = .None,
     db_actor: Option<std.sync.Sink<DbRequest>> = .None,
+    db_readers: Option<std.sync.Sink<DbRequest>> = .None,
     channels: Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> = .None,
     admin: Option<AdminConfig> = .None,
     security: Option<std.sync.Shared<std.sync.Mutex<SecurityStore>>> = .None,
@@ -285,6 +312,20 @@ pub fn App.with_db_actor(mut app: App, move sink: std.sync.Sink<DbRequest>) {
     app.db_actor = .Some(sink)
 }
 
+// Wire a reader pool: read ops (find/all/select/list_json/where/
+// count) send straight to this sink — every reader actor receives
+// from the one channel, so there is no router hop — while writes
+// keep serializing on with_db_actor's sink. See vena-sqlite
+// run_pool(reads, writes, path, readers).
+pub fn App.with_db_readers(mut app: App, move sink: std.sync.Sink<DbRequest>) {
+    let old = move app.db_readers
+    match move old {
+        .Some(old_sink) => std.sync.Sink.release(move old_sink),
+        .None => (),
+    }
+    app.db_readers = .Some(sink)
+}
+
 pub fn App.with_channels(mut app: App, move channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>) {
     let old = move app.channels
     match move old {
@@ -310,7 +351,7 @@ pub fn App.set_now(mut app: App, now: u64) {
 }
 
 pub fn App.close(move app: App) {
-    let App { db, sessions, queue, db_actor, channels, admin, security, .. } = move app
+    let App { db, sessions, queue, db_actor, db_readers, channels, admin, security, .. } = move app
     let _ = admin
     match move db {
         .Some(handle) => std.sync.Shared.release_mutex(move handle),
@@ -328,6 +369,10 @@ pub fn App.close(move app: App) {
         .Some(sink) => std.sync.Sink.release(move sink),
         .None => (),
     }
+    match move db_readers {
+        .Some(sink) => std.sync.Sink.release(move sink),
+        .None => (),
+    }
     match move channels {
         .Some(handle) => std.sync.Shared.release_mutex(move handle),
         .None => (),
@@ -338,11 +383,11 @@ pub fn App.close(move app: App) {
     }
 }
 
-priv fn make_ctx(app: App, move request: Request, params: Vec<(str, str)>) -> Context {
-    make_ctx_at(app, move request, params, app.now)
+priv fn make_ctx(app: App, move request: Request, move params: Vec<(str, str)>) -> Context {
+    make_ctx_at(app, move request, move params, app.now)
 }
 
-priv fn make_ctx_at(app: App, move request: Request, params: Vec<(str, str)>, now: u64) -> Context {
+priv fn make_ctx_at(app: App, move request: Request, move params: Vec<(str, str)>, now: u64) -> Context {
     let db: Option<std.sync.Shared<std.sync.Mutex<MemoryDb>>> = match app.db {
         .Some(handle) => .Some(handle.share()),
         .None => .None,
@@ -359,6 +404,10 @@ priv fn make_ctx_at(app: App, move request: Request, params: Vec<(str, str)>, no
         .Some(sink) => .Some(std.sync.Sink.share(sink)),
         .None => .None,
     }
+    let db_readers: Option<std.sync.Sink<DbRequest>> = match app.db_readers {
+        .Some(sink) => .Some(std.sync.Sink.share(sink)),
+        .None => .None,
+    }
     let channels: Option<std.sync.Shared<std.sync.Mutex<ChannelStore>>> = match app.channels {
         .Some(handle) => .Some(handle.share()),
         .None => .None,
@@ -367,11 +416,11 @@ priv fn make_ctx_at(app: App, move request: Request, params: Vec<(str, str)>, no
         .Some(handle) => .Some(handle.share()),
         .None => .None,
     }
-    Context { request: move request, params: params.clone(), db, sessions, queue, db_actor, channels, admin: app.admin.clone(), security, now }
+    Context { request: move request, params: move params, db, sessions, queue, db_actor, db_readers, channels, admin: app.admin.clone(), security, now }
 }
 
 pub fn App.new() -> App {
-    App { routes: [], pages: [], ws_routes: [], sse_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, channels: .None, admin: .None, security: .None, now: 0 }
+    App { routes: [], pages: [], ws_routes: [], sse_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, db_readers: .None, channels: .None, admin: .None, security: .None, now: 0 }
 }
 
 // API route handlers, Next.js route.ts style.
@@ -428,7 +477,7 @@ pub fn App.before(mut app: App, hook: fn(Context) -> Option<Response>) {
     app.befores.push(hook)
 }
 
-pub fn App.after(mut app: App, hook: fn(Context, move Response) -> Response) {
+pub fn App.after(mut app: App, hook: fn(Context, mut Response)) {
     app.afters.push(hook)
 }
 
@@ -483,20 +532,21 @@ pub fn App.handle_at(app: App, move request: Request, now: u64) -> Response {
     let allowed: Vec<str> = []
     let i: u64 = 0
     while i < app.routes.len() {
-        let route = app.routes[i].clone()
-        let params = match_pattern(route.pattern, request.path)
+        let params = match_pattern(app.routes[i].pattern, request.path)
         if params is .Some(found) {
-            if route.method != request.method {
-                allowed.push(route.method.name())
+            if app.routes[i].method != request.method {
+                allowed.push(app.routes[i].method.name())
             } else {
-                let ctx = make_ctx_at(app, move request.clone(), found.clone(), now)
-                let handler: fn(Context) -> Response = route.handler
+                let ctx = make_ctx_at(app, move request, move found, now)
+                let handler: fn(Context) -> Response = app.routes[i].handler
                 let early = run_befores(app, ctx)
-                let resp: Response = match early {
-                    .Some(resp) => resp.clone(),
-                    .None => handler(ctx).clone(),
+                if early is .Some(resp) {
+                    let out: Response = run_afters(app, ctx, resp.clone())
+                    close_ctx(move ctx)
+                    return move out
                 }
-                let out: Response = run_afters(app, ctx, move resp).clone()
+                let resp: Response = handler(ctx).clone()
+                let out: Response = run_afters(app, ctx, move resp)
                 close_ctx(move ctx)
                 return move out
             }
@@ -506,14 +556,13 @@ pub fn App.handle_at(app: App, move request: Request, now: u64) -> Response {
     if request.method == .Get {
         let j: u64 = 0
         while j < app.pages.len() {
-            let page_route = app.pages[j].clone()
-            let params = match_pattern(page_route.pattern, request.path)
+            let params = match_pattern(app.pages[j].pattern, request.path)
             if params is .Some(found) {
-                let ctx = make_ctx_at(app, move request.clone(), found.clone(), now)
-                let page: fn(Context) -> str = page_route.page
+                let ctx = make_ctx_at(app, move request, move found, now)
+                let page: fn(Context) -> str = app.pages[j].page
                 let early = run_befores(app, ctx)
                 if early is .Some(resp) {
-                    let out: Response = run_afters(app, ctx, move resp.clone()).clone()
+                    let out: Response = run_afters(app, ctx, resp.clone())
                     close_ctx(move ctx)
                     return move out
                 }
@@ -522,7 +571,7 @@ pub fn App.handle_at(app: App, move request: Request, now: u64) -> Response {
                     .Some(layout) => layout(ctx, move body).clone(),
                     .None => body.clone(),
                 }
-                let out: Response = run_afters(app, ctx, move Response.html(200, wrapped)).clone()
+                let out: Response = run_afters(app, ctx, move Response.html(200, wrapped))
                 close_ctx(move ctx)
                 return move out
             }
@@ -535,11 +584,11 @@ pub fn App.handle_at(app: App, move request: Request, now: u64) -> Response {
             let ctx = make_ctx_at(app, move request.clone(), [], now)
             let early = run_befores(app, ctx)
             if early is .Some(resp) {
-                let out: Response = run_afters(app, ctx, move resp.clone()).clone()
+                let out: Response = run_afters(app, ctx, move resp)
                 close_ctx(move ctx)
                 return move out
             }
-            let out: Response = run_afters(app, ctx, move Response.html(200, live_page_html(request.path, inner))).clone()
+            let out: Response = run_afters(app, ctx, move Response.html(200, live_page_html(request.path, inner)))
             close_ctx(move ctx)
             return move out
         }
@@ -547,24 +596,24 @@ pub fn App.handle_at(app: App, move request: Request, now: u64) -> Response {
     if request.method == .Options && allowed.len() > 0 {
         let ctx = make_ctx_at(app, move request.clone(), [], now)
         let early = run_befores(app, ctx)
-        let resp: Response = match early {
-            .Some(resp) => resp.clone(),
+        let resp: Response = match move early {
+            .Some(resp) => move resp,
             .None => Response.text(204, ""),
         }
-        let out: Response = run_afters(app, ctx, move resp).clone()
+        let out: Response = run_afters(app, ctx, move resp)
         close_ctx(move ctx)
         return move out
     }
     if allowed.len() > 0 {
         let allow: str = std.text.join(allowed, ", ")
         let resp = Response.error(405, "method not allowed")
-        return resp.with_header("Allow", allow)
+        return resp.with_header("Allow", move allow)
     }
     if app.not_found_page is .Some(page) {
         let ctx = make_ctx_at(app, move request.clone(), [], now)
             let early = run_befores(app, ctx)
             if early is .Some(resp) {
-                let out: Response = run_afters(app, ctx, move resp.clone()).clone()
+                let out: Response = run_afters(app, ctx, move resp)
                 close_ctx(move ctx)
                 return move out
             }
@@ -597,9 +646,8 @@ priv fn run_afters(app: App, ctx: Context, move resp: Response) -> Response {
     let out = move resp
     let i: u64 = 0
     while i < app.afters.len() {
-        let hook: fn(Context, move Response) -> Response = app.afters[i]
-        let next: Response = hook(ctx, move out).clone()
-        out = move next
+        let hook: fn(Context, mut Response) = app.afters[i]
+        hook(ctx, mut out)
         i += 1
     }
     move out
@@ -607,6 +655,20 @@ priv fn run_afters(app: App, ctx: Context, move resp: Response) -> Response {
 
 // Pattern segments: static, {param}, and a trailing {rest...} catch-all.
 priv fn match_pattern(pattern: str, path: str) -> Option<Vec<(str, str)>> {
+    // Fast path: a static pattern (no {param}) matches by equality
+    // alone — no segment splitting, no allocation. Most routes in a
+    // typical app are static, and every request walks the route table.
+    if !pattern.contains("{") {
+        if pattern == path { return .Some([]) }
+        // Segment matching ignored a trailing slash; keep that.
+        if pattern.len() == path.len() + 1 && pattern.starts_with(path) && pattern.ends_with("/") {
+            return .Some([])
+        }
+        if path.len() == pattern.len() + 1 && path.starts_with(pattern) && path.ends_with("/") {
+            return .Some([])
+        }
+        return .None
+    }
     let want = segments(pattern)
     let got = segments(path)
     let params: Vec<(str, str)> = []

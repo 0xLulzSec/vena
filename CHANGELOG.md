@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased — list-endpoint + RSS tuning
+
+- `ctx.sqlite_list_json(table, [.Int("id"), .Text("title"), .Bool("done")])`:
+  the driver renders the JSON array while stepping the prepared
+  statement — one buffer, cached render plan per connection, no Row
+  materialization, no per-row encode. Same op on Postgres (renders
+  from materialized rows) and `ctx.db_list_json` for the memory driver.
+- Reader pools without a router: `run_pool(reads, writes, ...)` +
+  `app.with_db_readers(...)`; handlers send reads straight to the
+  readers' shared channel. (Breaking: run_pool signature.)
+- After-hooks mutate in place: `fn(Context, mut Response)` +
+  `resp.add_header(...)` — the old move-in/return shape cloned the
+  whole body per hook. (Breaking: hook signature.)
+- Response constructors and DB context calls take bodies/fields/
+  columns by `move` instead of cloning them.
+- Bounded job queue (10,000 default, `queue_open_with_capacity`):
+  pushes past capacity are rejected instead of growing RSS without
+  limit when nothing drains the queue. `queue_push` returns `bool`.
+- SQLite page cache capped at 512 KiB/connection;
+  `vena_sqlite.release_memory` frees it on demand.
+- `ServeConfig.workers = 0` (new default) = adaptive, two workers
+  per CPU clamped 4..32.
+- Measured on instabox (median 3×10 s, 32 conns, Axum alongside):
+  notes list 33.2k → 77.7k rps (Axum 42.3k), RSS 47 → 7.5 MiB
+  (Axum 10.5). See BENCHMARK.md. 103/103 tests green.
+
 ## v0.4.0 — realtime streaming, cluster auth, pool health
 
 - Long-lived SSE push in vena-http (`app.sse(pattern, topic_template)`,

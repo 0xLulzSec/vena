@@ -28,12 +28,10 @@ priv fn note_json(row: vena.Row) -> str {
 }
 
 priv fn list_notes(ctx: vena.Context) -> vena.Response {
-    let parts: Vec<str> = []
-    for row in ctx.sqlite_all("notes") {
-        parts.push(note_json(row))
-    }
-    let joined: str = std.text.join(parts, ",")
-    vena.Response.raw_json(200, "[${joined}]")
+    // Rendered straight to JSON by the driver: one buffer, no Row
+    // materialization, no per-row encode. Column variants carry the
+    // JSON types (done is stored 0/1, rendered true/false).
+    vena.Response.raw_json(200, ctx.sqlite_list_json("notes", [.Int("id"), .Text("title"), .Bool("done")]))
 }
 
 @derive(std.Json)
@@ -45,11 +43,12 @@ priv fn create_note(ctx: vena.Context) -> vena.Response {
     v.required("title", input.title)
     v.min_len("title", input.title, 3)
     if !v.ok() { return v.error_response() }
-    let id: i64 = ctx.sqlite_insert("notes", [("title", .Text(input.title.clone())), ("done", .Bool(input.done))])
+    // Insert + read-back in one DB round trip.
+    let row = ctx.sqlite_insert_row("notes", [("title", .Text(input.title.clone())), ("done", .Bool(input.done))]) ?? vena.Row { fields: [] }
+    let id: i64 = row.int("id")
     let _broadcast: u64 = ctx.publish("notes", "{\"id\":${id},\"title\":${std.json.encode<str>(input.title)}}")
     let _live: u64 = ctx.publish("live:/live", "created")
     let _queued: bool = ctx.enqueue("note-created", "{\"id\":${id}}")
-    let row = ctx.sqlite_find("notes", id) ?? vena.Row { fields: [] }
     vena.Response.raw_json(201, note_json(row))
 }
 
@@ -169,12 +168,15 @@ priv fn release_db_actor(move state: std.sync.Shared<std.sync.Mutex<std.sync.Sin
     std.sync.Shared.release_mutex_with(move state, { move sink => std.sync.Sink.release(move sink) })
 }
 
-pub layer ExampleApp(move db_actor: std.sync.Shared<std.sync.Mutex<std.sync.Sink<vena.DbRequest>>>, move sessions: std.sync.Shared<std.sync.Mutex<vena.SessionStore>>, move queue: std.sync.Shared<std.sync.Mutex<vena.QueueStore>>, move channels: std.sync.Shared<std.sync.Mutex<vena.ChannelStore>>): vena.AppFactory {
+pub layer ExampleApp(move db_actor: std.sync.Shared<std.sync.Mutex<std.sync.Sink<vena.DbRequest>>>, move db_readers: std.sync.Shared<std.sync.Mutex<std.sync.Sink<vena.DbRequest>>>, move sessions: std.sync.Shared<std.sync.Mutex<vena.SessionStore>>, move queue: std.sync.Shared<std.sync.Mutex<vena.QueueStore>>, move channels: std.sync.Shared<std.sync.Mutex<vena.ChannelStore>>): vena.AppFactory {
     defer release_db_actor(move db_actor)
+    defer release_db_actor(move db_readers)
     fn build() -> vena.App {
         let app = build_app()
         let sink: std.sync.Sink<vena.DbRequest> = std.sync.Shared.with_mutex(db_actor, { mut s => std.sync.Sink.share(s) })
         app.with_db_actor(move sink)
+        let read_sink: std.sync.Sink<vena.DbRequest> = std.sync.Shared.with_mutex(db_readers, { mut s => std.sync.Sink.share(s) })
+        app.with_db_readers(move read_sink)
         app.with_sessions(sessions.share())
         app.with_queue(queue.share())
         app.with_channels(channels.share())
@@ -195,25 +197,49 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         if vena_sqlite.count(db, "notes") == 0 {
             let _seed: i64 = vena_sqlite.insert(db, "notes", [("title", .Text("seeded note")), ("done", .Bool(false))])
         }
-        let requests = std.sync.Channel.new<vena.DbRequest>(128)
-        let sink = requests.sink()
-        provide { ExampleApp(move std.sync.Shared.new_mutex(sink), move vena.sessions_open(), move vena.queue_open(), move vena.channels_open()) } {
+        // DB_READERS > 0: WAL reader pool — reads send straight to
+        // the readers' shared channel, writes serialize on the
+        // writer. 0 keeps the single DB actor (the read sink then
+        // points at the same channel). Production shape for
+        // read-heavy apps; see vena-sqlite run_pool.
+        let readers: u64 = std.num.parse_u64(std.sys.Env.var("DB_READERS") ?? "0") ?? 0
+        let writes = std.sync.Channel.new<vena.DbRequest>(128)
+        let reads = std.sync.Channel.new<vena.DbRequest>(128)
+        let sink = writes.sink()
+        let read_sink = if readers > 0 { reads.sink() } else { writes.sink() }
+        provide { ExampleApp(move std.sync.Shared.new_mutex(sink), move std.sync.Shared.new_mutex(read_sink), move vena.sessions_open(), move vena.queue_open(), move vena.channels_open()) } {
             let port_text: str = std.sys.Env.var("PORT") ?? "3000"
             let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
             scope {
+                if readers > 0 {
+                    // The pool opens its own writer + reader
+                    // connections; the seed connection's cache is
+                    // dead weight from here on.
+                    vena_sqlite.close(db)
+                }
                 let actor = fork {
-                    vena_sqlite.run_actor(requests, db)
+                    if readers > 0 {
+                        vena_sqlite.run_pool(reads, writes, db_path.clone(), readers)
+                    } else {
+                        vena_sqlite.run_actor(writes, db)
+                    }
                 }
                 let _served = try { vena_http.serve(vena_http.ServeConfig {
                     port,
-                    workers: std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "8") ?? 8,
+                    // WORKERS unset = adaptive (two per CPU, vena-http).
+                    workers: std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "0") ?? 0,
                     static_dir: "example/public",
                     static_prefix: "/public/",
+                    // ACCESS_LOG=0 in production: one stderr write
+                    // per request is a syscall on the hot path.
+                    access_log: (std.sys.Env.var("ACCESS_LOG") ?? "1") != "0",
                     sse_heartbeat_ms: std.num.parse_u64(std.sys.Env.var("SSE_HEARTBEAT_MS") ?? "15000") ?? 15000,
                 })? } catch { _ => () }
-                std.sync.Channel.close(requests)
+                std.sync.Channel.close(reads)
+                std.sync.Channel.close(writes)
                 actor.join_ok()
-                std.sync.Channel.close_drain(move requests, { move request => std.sync.Sink.release(move request.reply) })
+                std.sync.Channel.close_drain(move reads, { move request => std.sync.Sink.release(move request.reply) })
+                std.sync.Channel.close_drain(move writes, { move request => std.sync.Sink.release(move request.reply) })
                 vena_sqlite.close(db)
                 std.sync.Shared.release_mutex(move db)
             }

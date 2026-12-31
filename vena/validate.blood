@@ -12,7 +12,15 @@ pub fn Validator.new() -> Validator {
 }
 
 pub fn Validator.required(mut v: Validator, field: str, value: str) {
-    if value.trim().is_empty() {
+    // Blank = empty or all whitespace, checked in place (no trim clone).
+    let blank: bool = true
+    let i: u64 = 0
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 { blank = false }
+        i += 1
+    }
+    if blank {
         v.errors.push((field.clone(), "${field} is required"))
     }
 }
@@ -109,11 +117,11 @@ pub fn App.docs_page(app: App, title: str, version: str) -> str {
 }
 
 // Security defaults, Django style: attach with app.after(vena.security_headers).
-pub fn security_headers(ctx: Context, move resp: Response) -> Response {
-    let r1: Response = resp.with_header("x-content-type-options", "nosniff")
-    let r2: Response = r1.with_header("x-frame-options", "DENY")
-    let r3: Response = r2.with_header("referrer-policy", "strict-origin-when-cross-origin")
-    r3.with_header("content-security-policy", "default-src 'self'")
+pub fn security_headers(ctx: Context, mut resp: Response) {
+    resp.add_header("x-content-type-options", "nosniff")
+    resp.add_header("x-frame-options", "DENY")
+    resp.add_header("referrer-policy", "strict-origin-when-cross-origin")
+    resp.add_header("content-security-policy", "default-src 'self'")
 }
 
 // Permissive CORS for APIs: app.before(vena.cors_preflight) and
@@ -127,6 +135,6 @@ pub fn cors_preflight(ctx: Context) -> Option<Response> {
     .None
 }
 
-pub fn cors_headers(ctx: Context, move resp: Response) -> Response {
-    resp.with_header("access-control-allow-origin", "*")
+pub fn cors_headers(ctx: Context, mut resp: Response) {
+    resp.add_header("access-control-allow-origin", "*")
 }

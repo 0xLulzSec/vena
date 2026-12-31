@@ -20,20 +20,33 @@ pub struct QueueStore {
     dead: Vec<Job> = [],
     done: u64 = 0,
     next_id: u64 = 1,
+    // Backpressure bound: pushes past capacity are rejected (id 0 /
+    // false) instead of growing memory without limit when no worker
+    // drains the queue. 0 = unbounded (explicit opt-in only).
+    capacity: u64 = 10000,
 }
 
 pub fn queue_open() -> std.sync.Shared<std.sync.Mutex<QueueStore>> {
-    std.sync.Shared.new_mutex(QueueStore { jobs: [], dead: [], done: 0, next_id: 1 })
+    queue_open_with_capacity(10000)
 }
 
-pub fn queue_push(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, name: str, payload: str) {
-    let _ = queue_push_at(queue, name, payload, 0, 0)
+pub fn queue_open_with_capacity(capacity: u64) -> std.sync.Shared<std.sync.Mutex<QueueStore>> {
+    std.sync.Shared.new_mutex(QueueStore { jobs: [], dead: [], done: 0, next_id: 1, capacity })
+}
+
+// False when the queue is full (backpressure) — the job is not stored.
+pub fn queue_push(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, name: str, payload: str) -> bool {
+    queue_push_at(queue, name, payload, 0, 0) != 0
 }
 
 // Scheduled push: due at run_at (unix seconds), dead-lettered after
-// max_attempts failures (0 = retry forever). Returns the job id.
+// max_attempts failures (0 = retry forever). Returns the job id,
+// or 0 when the queue is at capacity.
 pub fn queue_push_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, name: str, payload: str, run_at: u64, max_attempts: u64) -> u64 {
     std.sync.Shared.with_mutex(queue, { mut store =>
+        if store.capacity > 0 && store.jobs.len() >= store.capacity {
+            return 0
+        }
         let id: u64 = store.next_id
         store.next_id += 1
         store.jobs.push(Job { name: name.clone(), payload: payload.clone(), id, run_at, attempts: 0, max_attempts })
@@ -61,20 +74,12 @@ pub fn queue_pop_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, now: u64
             }
             i += 1
         }
-        let result: Option<Job> = .None
-        if best < store.jobs.len() {
-            let job: Job = store.jobs[best].clone()
-            let rest: Vec<Job> = []
-            let j: u64 = 0
-            while j < store.jobs.len() {
-                if j != best { rest.push(store.jobs[j].clone()) }
-                j += 1
-            }
-            store.jobs = rest
-            store.done += 1
-            result = .Some(job)
-        }
-        result
+        if best >= store.jobs.len() { return .None }
+        // Remove in place: shifting the tail beats cloning every
+        // remaining job into a fresh Vec on each pop.
+        let job: Job = try { store.jobs.remove(best)? } catch { _ => return .None }
+        store.done += 1
+        .Some(move job)
     })
 }
 
@@ -86,13 +91,15 @@ pub fn queue_fail(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, job: Job, 
         let failed: Job = job.clone()
         failed.attempts += 1
         let requeued: bool = false
-        if failed.max_attempts == 0 || failed.attempts < failed.max_attempts {
+        let full: bool = store.capacity > 0 && store.jobs.len() >= store.capacity
+        if !full && (failed.max_attempts == 0 || failed.attempts < failed.max_attempts) {
             let shift: u64 = if failed.attempts > 10 { 10 } else { failed.attempts }
             let delay: u64 = base_backoff * (1 << shift)
             failed.run_at = now + if delay > 3600 { 3600 } else { delay }
             store.jobs.push(failed.clone())
             requeued = true
-        } else {
+        } else if store.capacity == 0 || store.dead.len() < store.capacity {
+            // Dead-letter list is bounded by the same capacity.
             store.dead.push(failed.clone())
         }
         requeued
@@ -125,10 +132,7 @@ pub fn queue_len(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> u64 {
 
 pub fn Context.enqueue(c: Context, name: str, payload: str) -> bool {
     match c.queue {
-        .Some(queue) => {
-            queue_push(queue, name, payload)
-            true
-        }
+        .Some(queue) => queue_push(queue, name, payload),
         .None => false,
     }
 }

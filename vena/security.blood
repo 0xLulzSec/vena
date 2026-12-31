@@ -74,7 +74,7 @@ pub fn Context.csrf_field(c: Context) -> str {
 // Attach the token for JS clients: readable cookie + header. The session
 // cookie itself stays HttpOnly; this one is deliberately not.
 pub fn Response.with_csrf_token(move r: Response, token: str) -> Response {
-    let r1: Response = r.with_header("x-csrf-token", token)
+    let r1: Response = r.with_header("x-csrf-token", token.clone())
     r1.with_header("set-cookie", "vena_csrf=${token}; Path=/; SameSite=Lax")
 }
 

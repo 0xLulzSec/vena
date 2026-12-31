@@ -196,6 +196,77 @@ pub fn insert_sql(table: str, fields: Vec<(str, DbValue)>) -> (str, Vec<DbValue>
     ("insert into ${table} (${std.text.join(names, ", ")}) values (${std.text.join(marks, ", ")})", params)
 }
 
+// Column-list select: handlers that render three columns should not
+// pay to materialize every column in the table. Identifiers come
+// from app code (like the table name), never from request input.
+pub fn select_sql(table: str, columns: Vec<str>) -> str {
+    if columns.is_empty() { return "select * from ${table} order by id" }
+    "select ${std.text.join(columns, ", ")} from ${table} order by id"
+}
+
+// A column to render as JSON, with the JSON type the handler wants.
+// The variant matters where storage is untyped: SQLite keeps booleans
+// as 0/1 integers, so only the app knows `done` renders as
+// true/false, not 0/1.
+@derive(Eq, Show)
+pub enum JsonColumn { Int(str), Real(str), Text(str), Bool(str) }
+
+pub fn JsonColumn.name(c: JsonColumn) -> str {
+    match c {
+        .Int(name) => name.clone(),
+        .Real(name) => name.clone(),
+        .Text(name) => name.clone(),
+        .Bool(name) => name.clone(),
+    }
+}
+
+pub fn select_json_sql(table: str, columns: Vec<JsonColumn>) -> str {
+    let names: Vec<str> = []
+    for column in columns {
+        names.push(column.name())
+    }
+    select_sql(table, names)
+}
+
+// Render materialized rows as a JSON array in one buffer. Drivers
+// that can render while stepping the result set (vena-sqlite) do so
+// directly and skip Row materialization entirely; this is the same
+// output for drivers that already hold Rows.
+pub fn rows_to_json(rows: Vec<Row>, columns: Vec<JsonColumn>) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_byte(91)
+    let first_row: bool = true
+    for row in rows {
+        if !first_row { out.push_byte(44) }
+        first_row = false
+        out.push_byte(123)
+        let k: u64 = 0
+        while k < columns.len() {
+            if k > 0 { out.push_byte(44) }
+            std.json.push_str(mut out, columns[k].name())
+            out.push_byte(58)
+            match row.get(columns[k].name()) {
+                .None => out.push_str("null"),
+                .Some(.Null) => out.push_str("null"),
+                .Some(value) => match columns[k] {
+                    .Int(_) => out.push_i64(match value { .Int(v) => v, .Bool(v) => if v { 1 } else { 0 }, _ => 0 }),
+                    .Bool(_) => out.push_str(if row.bool(columns[k].name()) { "true" } else { "false" }),
+                    .Text(_) => std.json.push_str(mut out, row.text(columns[k].name())),
+                    .Real(_) => match value {
+                        .Real(v) => out.push_str(std.json.encode<f64>(v)),
+                        .Int(v) => out.push_i64(v),
+                        _ => out.push_str("null"),
+                    },
+                }
+            }
+            k += 1
+        }
+        out.push_byte(125)
+    }
+    out.push_byte(93)
+    out.into_str() ?? "[]"
+}
+
 pub fn update_sql(table: str, id: i64, fields: Vec<(str, DbValue)>) -> (str, Vec<DbValue>) {
     let sets: Vec<str> = []
     let params: Vec<DbValue> = []
@@ -219,11 +290,11 @@ pub fn db_open() -> std.sync.Shared<std.sync.Mutex<MemoryDb>> {
     std.sync.Shared.new_mutex(MemoryDb { tables: Map.new<str, Vec<Row>>(), next_id: Map.new<str, u64>() })
 }
 
-pub fn db_insert(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, fields: Vec<(str, DbValue)>) -> i64 {
+pub fn db_insert(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, move fields: Vec<(str, DbValue)>) -> i64 {
     std.sync.Shared.with_mutex(db, { mut store =>
         let id: u64 = (store.next_id.lookup(table) ?? 0) + 1
         store.next_id.insert(table.clone(), id)
-        let row = Row { fields: fields.clone() }
+        let row = Row { fields: move fields }
         row.set("id", .Int(id.to_i64()))
         let rows: Vec<Row> = store.tables.lookup(table) ?? []
         rows.push(row)
@@ -262,7 +333,7 @@ pub fn db_where(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, colum
     })
 }
 
-pub fn db_update(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, id: i64, fields: Vec<(str, DbValue)>) -> bool {
+pub fn db_update(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str, id: i64, move fields: Vec<(str, DbValue)>) -> bool {
     std.sync.Shared.with_mutex(db, { mut store =>
         let rows: Vec<Row> = store.tables.lookup(table) ?? []
         let done: bool = false
@@ -307,9 +378,9 @@ pub fn db_count(db: std.sync.Shared<std.sync.Mutex<MemoryDb>>, table: str) -> u6
 
 
 // Context conveniences: ctx.db_insert("notes", [...]) etc.
-pub fn Context.db_insert(c: Context, table: str, fields: Vec<(str, DbValue)>) -> i64 {
+pub fn Context.db_insert(c: Context, table: str, move fields: Vec<(str, DbValue)>) -> i64 {
     match c.db {
-        .Some(db) => db_insert(db, table, fields),
+        .Some(db) => db_insert(db, table, move fields),
         .None => 0,
     }
 }
@@ -335,9 +406,9 @@ pub fn Context.db_where(c: Context, table: str, column: str, value: DbValue) -> 
     }
 }
 
-pub fn Context.db_update(c: Context, table: str, id: i64, fields: Vec<(str, DbValue)>) -> bool {
+pub fn Context.db_update(c: Context, table: str, id: i64, move fields: Vec<(str, DbValue)>) -> bool {
     match c.db {
-        .Some(db) => db_update(db, table, id, fields),
+        .Some(db) => db_update(db, table, id, move fields),
         .None => false,
     }
 }
@@ -358,8 +429,28 @@ pub fn Context.db_count(c: Context, table: str) -> u64 {
 
 // Opaque SQLite connection handle; the driver lives in vena-sqlite so
 // the core stays dependency-free. Context carries it like the memory db.
+// One cached prepared statement (vena-sqlite bookkeeping).
+pub struct CachedStmt {
+    sql: str,
+    stmt: u64,
+    // Result column names, read once when first stepped.
+    names: Vec<str> = [],
+}
+
 pub struct SqliteConn {
     raw: u64 = 0,
+    // Driver bookkeeping (vena-sqlite): prepared-statement cache —
+    // an app issues a handful of distinct statements, so a linear
+    // scan beats a hash map here. Finalized on close/reconnect.
+    stmts: Vec<CachedStmt> = [],
+    // Driver bookkeeping (vena-sqlite): last list_json render plan
+    // (table + typed columns -> SQL, per-column `{"name":` prefixes,
+    // kind codes), so a repeated list endpoint rebuilds none of it.
+    json_table: str = "",
+    json_columns: Vec<JsonColumn> = [],
+    json_sql: str = "",
+    json_prefixes: Vec<str> = [],
+    json_kinds: Vec<u8> = [],
     // Driver bookkeeping (vena-sqlite): where to reopen on reconnect,
     // whether the handle is a query_only reader, reconnects so far.
     path: str = "",
@@ -375,6 +466,8 @@ pub struct DbReply {
     rows: Vec<Row> = [],
     ok: bool = false,
     count: u64 = 0,
+    // Rendered JSON array for op "list_json" (empty otherwise).
+    json: str = "",
 }
 
 pub struct DbRequest {
@@ -384,25 +477,43 @@ pub struct DbRequest {
     fields: Vec<(str, DbValue)> = [],
     column: str = "",
     value: DbValue = .Null,
+    // Column list for op "select" (empty = every column).
+    columns: Vec<str> = [],
+    // Typed column list for op "list_json".
+    json_columns: Vec<JsonColumn> = [],
     reply: std.sync.Sink<DbReply>,
 }
 
-priv fn Context.db_call(c: Context, op: str, table: str, id: i64, fields: Vec<(str, DbValue)>, column: str, value: DbValue) -> DbReply {
-    match c.db_actor {
+// Read ops may run on any reader-pool connection; everything else
+// (writes, ping, unknown ops) serializes on the writer actor.
+pub fn is_read_op(op: str) -> bool {
+    op == "find" || op == "all" || op == "select" || op == "list_json" || op == "where" || op == "count"
+}
+
+priv fn Context.db_call(c: Context, op: str, table: str, id: i64, move fields: Vec<(str, DbValue)>, column: str, value: DbValue, move columns: Vec<str>, move json_columns: Vec<JsonColumn>) -> DbReply {
+    // With a reader pool wired, reads go straight to the readers'
+    // shared channel — no router actor hop in between.
+    let sink: Option<std.sync.Sink<DbRequest>> = if is_read_op(op) && c.db_readers is .Some(_) {
+        match c.db_readers { .Some(s) => .Some(std.sync.Sink.share(s)), .None => .None }
+    } else {
+        match c.db_actor { .Some(s) => .Some(std.sync.Sink.share(s)), .None => .None }
+    }
+    match move sink {
         .Some(sink) => {
             let reply_channel = std.sync.Channel.new<DbReply>(1)
             let request = DbRequest {
                 op: op.clone(),
                 table: table.clone(),
                 id,
-                fields: fields.clone(),
+                fields: move fields,
                 column: column.clone(),
                 value: value.clone(),
+                columns: move columns,
+                json_columns: move json_columns,
                 reply: reply_channel.sink(),
             }
-            let actor_sink = std.sync.Sink.share(sink)
-            let sent = actor_sink.send(move request)
-            std.sync.Sink.release(move actor_sink)
+            let sent = sink.send(move request)
+            std.sync.Sink.release(move sink)
             let failed: bool = match move sent {
                 .Ok(_) => false,
                 .Err(.Full { item }) => {
@@ -428,31 +539,65 @@ priv fn Context.db_call(c: Context, op: str, table: str, id: i64, fields: Vec<(s
     }
 }
 
-pub fn Context.sqlite_insert(c: Context, table: str, fields: Vec<(str, DbValue)>) -> i64 {
-    c.db_call("insert", table, 0, fields, "", .Null).id
+pub fn Context.sqlite_insert(c: Context, table: str, move fields: Vec<(str, DbValue)>) -> i64 {
+    c.db_call("insert", table, 0, move fields, "", .Null, [], []).id
 }
 
 pub fn Context.sqlite_find(c: Context, table: str, id: i64) -> Option<Row> {
-    let reply: DbReply = c.db_call("find", table, id, [], "", .Null)
+    let reply: DbReply = c.db_call("find", table, id, [], "", .Null, [], [])
     if reply.rows.is_empty() { .None } else { .Some(reply.rows[0].clone()) }
 }
 
 pub fn Context.sqlite_all(c: Context, table: str) -> Vec<Row> {
-    c.db_call("all", table, 0, [], "", .Null).rows
+    c.db_call("all", table, 0, [], "", .Null, [], []).rows
 }
 
 pub fn Context.sqlite_where(c: Context, table: str, column: str, value: DbValue) -> Vec<Row> {
-    c.db_call("where", table, 0, [], column, value).rows
+    c.db_call("where", table, 0, [], column, value, [], []).rows
 }
 
-pub fn Context.sqlite_update(c: Context, table: str, id: i64, fields: Vec<(str, DbValue)>) -> bool {
-    c.db_call("update", table, id, fields, "", .Null).ok
+pub fn Context.sqlite_update(c: Context, table: str, id: i64, move fields: Vec<(str, DbValue)>) -> bool {
+    c.db_call("update", table, id, move fields, "", .Null, [], []).ok
 }
 
 pub fn Context.sqlite_delete(c: Context, table: str, id: i64) -> bool {
-    c.db_call("delete", table, id, [], "", .Null).ok
+    c.db_call("delete", table, id, [], "", .Null, [], []).ok
 }
 
 pub fn Context.sqlite_count(c: Context, table: str) -> u64 {
-    c.db_call("count", table, 0, [], "", .Null).count
+    c.db_call("count", table, 0, [], "", .Null, [], []).count
+}
+
+// List only the columns the handler renders: ctx.sqlite_select(
+// "notes", ["id", "title", "done"]) instead of materializing the
+// whole row (timestamps and all) for every record.
+pub fn Context.sqlite_select(c: Context, table: str, move columns: Vec<str>) -> Vec<Row> {
+    c.db_call("select", table, 0, [], "", .Null, move columns, []).rows
+}
+
+// List a table rendered straight to a JSON array: the driver steps
+// the result set into one buffer, so a list handler pays for neither
+// Row materialization nor a JSON encode per row. Column variants
+// carry the JSON types (see JsonColumn); identifiers come from app
+// code, never from request input.
+//
+//   ctx.sqlite_list_json("notes", [.Int("id"), .Text("title"), .Bool("done")])
+//   // [{"id":1,"title":"seeded note","done":false}, ...]
+pub fn Context.sqlite_list_json(c: Context, table: str, move columns: Vec<JsonColumn>) -> str {
+    let reply: DbReply = c.db_call("list_json", table, 0, [], "", .Null, [], move columns)
+    let DbReply { json, .. } = move reply
+    if json.is_empty() { "[]" } else { move json }
+}
+
+// Same rendering over the in-memory driver.
+pub fn Context.db_list_json(c: Context, table: str, columns: Vec<JsonColumn>) -> str {
+    rows_to_json(c.db_all(table), columns)
+}
+
+// Insert and read the created row back in one actor round trip
+// (the create-then-render handler shape), instead of an insert
+// request followed by a separate find request.
+pub fn Context.sqlite_insert_row(c: Context, table: str, move fields: Vec<(str, DbValue)>) -> Option<Row> {
+    let reply: DbReply = c.db_call("insert_row", table, 0, move fields, "", .Null, [], [])
+    if reply.rows.is_empty() { .None } else { .Some(reply.rows[0].clone()) }
 }
