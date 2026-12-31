@@ -22,4 +22,5 @@ reproduction if you can.
 - `vena-cli` spawns `blood` subprocesses for `dev`/`build` with
   fixed argument lists, never shell strings from untrusted input.
 - Packages declare the minimum capabilities they need; core `vena`
-  needs only `.Clock`.
+  declares `.Clock`, `.Fs`, `.Net`, and `.Random` (the last mints
+  CSPRNG session and CSRF tokens).

@@ -42,8 +42,8 @@ priv fn require_key(ctx: Context) -> Option<Response> {
     .None
 }
 
-priv fn stamp(ctx: Context, move resp: Response) -> Response {
-    resp.with_header("x-powered-by", "vena")
+priv fn stamp(ctx: Context, mut resp: Response) {
+    resp.add_header("x-powered-by", "vena")
 }
 
 priv fn build_app() -> App {
@@ -140,4 +140,13 @@ test "file-based routing convention" {
     assert file_route("app/(marketing)/about/page.blood") == .Some("/about")
     assert file_route("app/layout.blood") == .None
     assert file_route("lib/util.blood") == .None
+}
+
+test "static route trailing slash still matches" {
+    let app = build_app()
+    let req = Request.new(.Get, "/api/notes/")
+    req.headers.push(("x-key", "secret"))
+    let resp = app.handle(move req)
+    assert resp.status == 200
+    app.close()
 }

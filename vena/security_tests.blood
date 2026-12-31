@@ -24,85 +24,94 @@ priv fn header_of(resp: Response, name: str) -> str {
 }
 
 test "session expires after ttl and purge removes it" {
-    let store = sessions_open_with_ttl(60)
-    let token: str = session_create_at(store, 7, "secret", 1000)
-    assert (session_user_id_at(store, token, 1059) ?? 0) == 7
-    assert session_user_id_at(store, token, 1060) is .None
-    // lazy expiry already deleted it
-    assert sessions_purge_expired(store, 2000) == 0
-    let a: str = session_create_at(store, 1, "secret", 1000)
-    let b: str = session_create_at(store, 2, "secret", 5000)
-    assert a != b
-    assert sessions_purge_expired(store, 2000) == 1
-    assert (session_user_id_at(store, b, 2000) ?? 0) == 2
-    std.sync.Shared.release_mutex(move store)
+    provide { std.sys.Host } {
+        let store = sessions_open_with_ttl(60)
+        let token: str = session_create_at(store, 7, "secret", 1000)
+        assert (session_user_id_at(store, token, 1059) ?? 0) == 7
+        assert session_user_id_at(store, token, 1060) is .None
+        // lazy expiry already deleted it
+        assert sessions_purge_expired(store, 2000) == 0
+        let a: str = session_create_at(store, 1, "secret", 1000)
+        let b: str = session_create_at(store, 2, "secret", 5000)
+        assert a != b
+        assert sessions_purge_expired(store, 2000) == 1
+        assert (session_user_id_at(store, b, 2000) ?? 0) == 2
+        std.sync.Shared.release_mutex(move store)
+    }
 }
 
 test "session rotation kills old token, keeps user" {
-    let store = sessions_open_with_ttl(60)
-    let old: str = session_create_at(store, 9, "secret", 1000)
-    let rotated: str = session_rotate(store, old, "secret", 1010) ?? ""
-    assert !rotated.is_empty() && rotated != old
-    assert session_user_id_at(store, old, 1011) is .None
-    assert (session_user_id_at(store, rotated, 1011) ?? 0) == 9
-    // rotating an unknown/expired token fails
-    assert session_rotate(store, old, "secret", 1012) is .None
-    assert session_rotate(store, rotated, "secret", 9999) is .None
-    std.sync.Shared.release_mutex(move store)
+    provide { std.sys.Host } {
+        let store = sessions_open_with_ttl(60)
+        let old: str = session_create_at(store, 9, "secret", 1000)
+        let rotated: str = session_rotate(store, old, "secret", 1010) ?? ""
+        assert !rotated.is_empty() && rotated != old
+        assert session_user_id_at(store, old, 1011) is .None
+        assert (session_user_id_at(store, rotated, 1011) ?? 0) == 9
+        // rotating an unknown/expired token fails
+        assert session_rotate(store, old, "secret", 1012) is .None
+        assert session_rotate(store, rotated, "secret", 9999) is .None
+        std.sync.Shared.release_mutex(move store)
+    }
 }
 
 test "csrf blocks forged post, allows token header and form field" {
-    let sessions = sessions_open()
-    let token: str = session_create(sessions, 3, "secret")
-    let security = security_open(SecurityConfig { csrf_secret: "s3cr3t", csrf_exempt: ["/api/"], rate_limit: 0, rate_window: 60 })
-    let app = App.new()
-    app.with_sessions(sessions.share())
-    app.with_security(security.share())
-    app.before(csrf_protect)
-    app.post("/transfer", ok_handler)
-    app.post("/api/notes", ok_handler)
-    app.get("/form", csrf_echo)
-    let cookie: Vec<(str, str)> = [("cookie", "vena_session=${token}")]
-    // forged: session cookie, no token
-    let forged = app.handle(move req(.Post, "/transfer", cookie, "amount=100"))
-    assert forged.status == 403
-    // valid header token
-    let good: str = csrf_token_for("s3cr3t", token)
-    let with_header = app.handle(move req(.Post, "/transfer", [("cookie", "vena_session=${token}"), ("x-csrf-token", good.clone())], ""))
-    assert with_header.status == 200
-    // valid form field
-    let with_form = app.handle(move req(.Post, "/transfer", cookie.clone(), "_csrf=${good}&amount=5"))
-    assert with_form.status == 200
-    // exempt prefix passes without token
-    let exempt = app.handle(move req(.Post, "/api/notes", cookie.clone(), "{}"))
-    assert exempt.status == 200
-    // safe method passes and ctx.csrf_token matches the derived token
-    let form = app.handle(move req(.Get, "/form", cookie, ""))
-    assert form.status == 200
-    assert form.body == good
-    assert header_of(form, "x-csrf-token") == good
-    app.close()
-    std.sync.Shared.release_mutex(move sessions)
-    std.sync.Shared.release_mutex(move security)
+    provide { std.sys.Host } {
+        let sessions = sessions_open()
+        let token: str = session_create(sessions, 3, "secret")
+        let security = security_open(SecurityConfig { csrf_secret: "test-csrf-secret-0123456789", csrf_exempt: ["/api/"], rate_limit: 0, rate_window: 60 })
+        let app = App.new()
+        app.with_sessions(sessions.share())
+        app.with_security(security.share())
+        app.before(csrf_protect)
+        app.post("/transfer", ok_handler)
+        app.post("/api/notes", ok_handler)
+        app.get("/form", csrf_echo)
+        let cookie: Vec<(str, str)> = [("cookie", "vena_session=${token}")]
+        // forged: session cookie, no token
+        let forged = app.handle(move req(.Post, "/transfer", cookie, "amount=100"))
+        assert forged.status == 403
+        // valid header token
+        let good: str = csrf_token_for("test-csrf-secret-0123456789", token)
+        let with_header = app.handle(move req(.Post, "/transfer", [("cookie", "vena_session=${token}"), ("x-csrf-token", good.clone())], ""))
+        assert with_header.status == 200
+        // valid form field
+        let with_form = app.handle(move req(.Post, "/transfer", cookie.clone(), "_csrf=${good}&amount=5"))
+        assert with_form.status == 200
+        // exempt prefix passes without token
+        let exempt = app.handle(move req(.Post, "/api/notes", cookie.clone(), "{}"))
+        assert exempt.status == 200
+        // safe method passes and ctx.csrf_token matches the derived token
+        let form = app.handle(move req(.Get, "/form", cookie, ""))
+        assert form.status == 200
+        assert form.body == good
+        assert header_of(form, "x-csrf-token") == good
+        assert header_of(form, "set-cookie").contains("Secure")
+        app.close()
+        std.sync.Shared.release_mutex(move sessions)
+        std.sync.Shared.release_mutex(move security)
+    }
 }
 
 test "rate limit returns 429 with retry-after, resets next window" {
-    let security = security_open(SecurityConfig { csrf_secret: "", csrf_exempt: [], rate_limit: 2, rate_window: 60 })
-    let app = App.new()
-    app.with_security(security.share())
-    app.before(rate_limit)
-    app.get("/api/notes", ok_handler)
-    let ip: Vec<(str, str)> = [("x-forwarded-for", "1.2.3.4, 10.0.0.1")]
-    assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1000).status == 200
-    assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1001).status == 200
-    let blocked = app.handle_at(move req(.Get, "/api/notes", ip, ""), 1002)
-    assert blocked.status == 429
-    assert header_of(blocked, "retry-after") == "58"
-    // other client unaffected, same client ok in next window
-    assert app.handle_at(move req(.Get, "/api/notes", [("x-real-ip", "5.6.7.8")], ""), 1002).status == 200
-    assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1060).status == 200
-    app.close()
-    std.sync.Shared.release_mutex(move security)
+    provide { std.sys.Host } {
+        let security = security_open(SecurityConfig { csrf_secret: "", csrf_exempt: [], rate_limit: 2, rate_window: 60, trust_proxy: true })
+        let app = App.new()
+        app.with_security(security.share())
+        app.before(rate_limit)
+        app.get("/api/notes", ok_handler)
+        let ip: Vec<(str, str)> = [("x-forwarded-for", "1.2.3.4, 10.0.0.1")]
+        assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1000).status == 200
+        assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1001).status == 200
+        let blocked = app.handle_at(move req(.Get, "/api/notes", ip, ""), 1002)
+        assert blocked.status == 429
+        assert header_of(blocked, "retry-after") == "58"
+        // other client unaffected, same client ok in next window
+        assert app.handle_at(move req(.Get, "/api/notes", [("x-real-ip", "5.6.7.8")], ""), 1002).status == 200
+        assert app.handle_at(move req(.Get, "/api/notes", ip, ""), 1060).status == 200
+        app.close()
+        std.sync.Shared.release_mutex(move security)
+    }
 }
 
 test "queue delays, retries with backoff, dead-letters" {
@@ -128,4 +137,160 @@ test "queue delays, retries with backoff, dead-letters" {
     assert queue_len(q) == 0
     assert queue_next_due(q) is .None
     std.sync.Shared.release_mutex(move q)
+}
+
+priv fn login_form(ctx: Context) -> Response {
+    let token: str = ctx.csrf_token()
+    let resp = Response.html(200, ctx.csrf_field_with(token))
+    resp.with_csrf_token(token)
+}
+
+test "session tokens are CSPRNG, not derived from secret or counter" {
+    provide { std.sys.Host } {
+        let store = sessions_open()
+        let a: str = session_create(store, 7, "secret")
+        let b: str = session_create(store, 7, "secret")
+        assert a.len() == 64 && b.len() == 64
+        assert a != b
+        // The old deterministic derivations mint nothing now.
+        let old_first: str = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("secret:7:1")))
+        let old_second: str = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("secret:7:2")))
+        assert a != old_first && a != old_second && b != old_first && b != old_second
+        assert is_hex64(a) && is_hex64(b)
+        assert new_session_token() != new_session_token()
+        assert new_session_token().len() == 64
+        std.sync.Shared.release_mutex(move store)
+    }
+}
+
+test "session pool fails closed when empty, refill restores it" {
+    provide { std.sys.Host } {
+        let store = sessions_open_with_ttl(60)
+        let made: u64 = 0
+        while true {
+            let token: str = session_create(store, 1, "")
+            if token.is_empty() { break }
+            made += 1
+            assert made <= 32
+        }
+        assert made == 32
+        assert sessions_pool_len(store) == 0
+        sessions_refill(store)
+        assert sessions_pool_len(store) >= 16
+        assert !session_create(store, 1, "").is_empty()
+        std.sync.Shared.release_mutex(move store)
+    }
+}
+
+test "cookies are Secure by default and cannot break out" {
+    let resp = Response.text(200, "ok").with_cookie("vena_session", "abc; Domain=evil.example.com", 3600)
+    let cookie: str = header_of(resp, "set-cookie")
+    assert cookie.starts_with("vena_session=abcDomain=evil.example.com;")
+    assert cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Lax")
+    let crlf = Response.text(200, "ok").with_cookie("x", "v\r\nset-cookie: evil=1", 1)
+    assert !header_of(crlf, "set-cookie").contains("\r")
+    assert !header_of(crlf, "set-cookie").contains("\n")
+    // Invalid cookie name drops the cookie entirely.
+    let bad = Response.text(200, "ok").with_cookie("bad name\r\nx: y", "v", 1)
+    assert header_of(bad, "set-cookie") == ""
+    // Explicit insecure opt-out for plain-HTTP development.
+    let dev = Response.text(200, "ok").with_cookie_insecure("vena_session", "abc", 3600)
+    assert !header_of(dev, "set-cookie").contains("Secure")
+    let csrf_dev = Response.text(200, "ok").with_csrf_token_insecure("tok")
+    assert !header_of(csrf_dev, "set-cookie").contains("Secure")
+}
+
+test "csrf fails closed without store or with weak secret" {
+    provide { std.sys.Host } {
+        // No security store wired at all.
+        let bare = App.new()
+        bare.before(csrf_protect)
+        bare.post("/transfer", ok_handler)
+        bare.get("/form", ok_handler)
+        assert bare.handle(move req(.Post, "/transfer", [], "")).status == 403
+        assert bare.handle(move req(.Get, "/form", [], "")).status == 200
+        bare.close()
+        // Weak secret: token derivation refuses, mutating POST 403.
+        assert csrf_token_for("", "session") == ""
+        assert csrf_token_for("short", "session") == ""
+        let security = security_open(SecurityConfig { csrf_secret: "short", csrf_exempt: ["/api/"], rate_limit: 0, rate_window: 60 })
+        let app = App.new()
+        app.with_security(security.share())
+        app.before(csrf_protect)
+        app.post("/transfer", ok_handler)
+        app.post("/api/notes", ok_handler)
+        let cookie: Vec<(str, str)> = [("cookie", "vena_session=whatever")]
+        assert app.handle(move req(.Post, "/transfer", cookie.clone(), "")).status == 403
+        // Exempt token-auth prefix still passes.
+        assert app.handle(move req(.Post, "/api/notes", cookie, "{}")).status == 200
+        app.close()
+        std.sync.Shared.release_mutex(move security)
+    }
+}
+
+test "csrf login post needs signed pre-session token" {
+    provide { std.sys.Host } {
+        let security = security_open(SecurityConfig { csrf_secret: "test-csrf-secret-0123456789", csrf_exempt: [], rate_limit: 0, rate_window: 60 })
+        let app = App.new()
+        app.with_security(security.share())
+        app.before(csrf_protect)
+        app.get("/login", login_form)
+        app.post("/login", ok_handler)
+        // Login CSRF: no cookie, no token.
+        assert app.handle(move req(.Post, "/login", [], "user=1")).status == 403
+        // GET the form: capture token + cookie, then POST both.
+        let form = app.handle(move req(.Get, "/login", [], ""))
+        assert form.status == 200
+        let token: str = header_of(form, "x-csrf-token")
+        assert token.contains(".")
+        assert form.body.contains(token)
+        assert header_of(form, "set-cookie").contains("Secure")
+        let cookie: Vec<(str, str)> = [("cookie", "vena_csrf=${token}")]
+        assert app.handle(move req(.Post, "/login", cookie.clone(), "_csrf=${token}")).status == 200
+        // Cookie without the form token, and a forged MAC, both fail.
+        assert app.handle(move req(.Post, "/login", cookie, "user=1")).status == 403
+        let forged: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let forged_cookie: Vec<(str, str)> = [("cookie", "vena_csrf=${forged}")]
+        assert app.handle(move req(.Post, "/login", forged_cookie, "_csrf=${forged}")).status == 403
+        app.close()
+        std.sync.Shared.release_mutex(move security)
+    }
+}
+
+test "csrf exempt prefixes match on normalized path only" {
+    assert normalize_path("/api/../transfer") == "/transfer"
+    assert normalize_path("//api//notes") == "/api/notes"
+    assert normalize_path("/%61pi/notes") == "/api/notes"
+    assert normalize_path("/api/%2e%2e/transfer") == "/transfer"
+    assert normalize_path("/") == "/"
+    provide { std.sys.Host } {
+        let security = security_open(SecurityConfig { csrf_secret: "test-csrf-secret-0123456789", csrf_exempt: ["/api/"], rate_limit: 0, rate_window: 60 })
+        let app = App.new()
+        app.with_security(security.share())
+        app.before(csrf_protect)
+        app.post("/api/notes", ok_handler)
+        app.post("/api/../transfer", ok_handler)
+        app.post("/apiary", ok_handler)
+        let cookie: Vec<(str, str)> = [("cookie", "vena_session=whatever")]
+        assert app.handle(move req(.Post, "/api/notes", cookie.clone(), "{}")).status == 200
+        assert app.handle(move req(.Post, "/api/../transfer", cookie.clone(), "")).status == 403
+        assert app.handle(move req(.Post, "/apiary", cookie, "")).status == 403
+        app.close()
+        std.sync.Shared.release_mutex(move security)
+    }
+}
+
+test "rate limit ignores forwarded headers unless trust_proxy" {
+    provide { std.sys.Host } {
+        let security = security_open(SecurityConfig { csrf_secret: "", csrf_exempt: [], rate_limit: 1, rate_window: 60 })
+        let app = App.new()
+        app.with_security(security.share())
+        app.before(rate_limit)
+        app.get("/api/notes", ok_handler)
+        assert app.handle_at(move req(.Get, "/api/notes", [("x-forwarded-for", "1.1.1.1")], ""), 1000).status == 200
+        // Spoofing a fresh forwarded IP does not dodge the limit.
+        assert app.handle_at(move req(.Get, "/api/notes", [("x-forwarded-for", "2.2.2.2")], ""), 1001).status == 429
+        app.close()
+        std.sync.Shared.release_mutex(move security)
+    }
 }

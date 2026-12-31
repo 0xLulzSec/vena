@@ -456,6 +456,9 @@ pub struct SqliteConn {
     path: str = "",
     readonly: bool = false,
     reconnects: u64 = 0,
+    // Durability mode applied on open/reconnect (vena-sqlite):
+    // "OFF" | "NORMAL" | "FULL" | "EXTRA" (SQLite synchronous).
+    synchronous: str = "NORMAL",
 }
 
 // DB actor protocol: stored handlers cannot call FFI/services, so they

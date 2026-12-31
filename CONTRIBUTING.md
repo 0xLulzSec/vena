@@ -25,7 +25,7 @@ Prerequisites: Blood 0.0.28 on your `PATH`, plus a C toolchain for
 
 ```sh
 ./scripts/fetch-sqlite.sh   # once: SQLite amalgamation (public domain, checksum-verified)
-blood test        # whole workspace — must stay green (32 tests)
+blood test        # whole workspace — must stay green
 blood check       # ownership / effects / capability checker
 blood build example.main -o /tmp/vena-example
 PORT=3000 DB_PATH=example.db /tmp/vena-example
@@ -43,7 +43,7 @@ blood map --sig 'std.sys.*'   # typed stdlib signatures
 
 | Path | What |
 |---|---|
-| `vena/` | Framework core. Zero dependencies, zero capabilities. |
+| `vena/` | Framework core. Zero dependencies; caps Clock/Fs/Net only. |
 | `vena-http/` | HTTP/1.1 adapter (worker pool, keep-alive, static, WS upgrade). |
 | `vena-sqlite/` | SQLite driver + DB actor; `vendor/` is the public-domain amalgamation — do not edit it. |
 | `vena-cli/` | The `vena` CLI: `new`, `gen`, `dev`, `build`. |

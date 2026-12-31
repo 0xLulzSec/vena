@@ -94,7 +94,7 @@ pub fn queue_persist_push_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>,
 }
 
 pub fn queue_persist_push(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, name: str, payload: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    queue_persist_push_at(queue, path, name, payload, 0, 0)
+    queue_persist_push_at(queue, path, name, payload, 0, 0)?
 }
 
 // Pop + record the claim. The pop event is appended after the job is

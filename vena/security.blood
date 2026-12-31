@@ -1,21 +1,28 @@
 namespace vena
 
-// Security pack: CSRF protection and rate limiting as before-middleware,
-// Django/Laravel style. Stored handler fns cannot capture config or carry
-// ambient services (Clock included), so config + limiter state travel as
-// data in Context (App.with_security) and the current time travels as
-// Context.now (unix seconds), supplied by the adapter via
-// App.handle_at(app, request, vena.unix_now()) or App.set_now.
+// Security pack: CSRF protection and rate limiting as before-middleware.
+// Stored handler fns cannot capture config or carry ambient services
+// (Clock/Random included), so config + limiter state travel as data in
+// Context (App.with_security), the current time travels as Context.now
+// (unix seconds, supplied by the adapter), and pre-session CSRF token
+// seeds are pre-minted into a pool where Random is available
+// (security_open / App.refill_token_pools).
 //
 //   let security = vena.security_open(vena.SecurityConfig {
-//       csrf_secret: env_secret,
-//       csrf_exempt: ["/api/"],       // token-auth APIs skip CSRF
-//       rate_limit: 100,              // requests per window per client
-//       rate_window: 60,              // seconds; 0 limit disables
+//       csrf_secret: env_secret,   // at least 16 chars, from env/secret store
+//       csrf_exempt: ["/api/"],    // token-auth APIs skip CSRF
+//       rate_limit: 100,           // requests per window per client
+//       rate_window: 60,           // seconds; 0 limit disables
+//       trust_proxy: false,        // only behind a proxy that overwrites XFF
 //   })
 //   app.with_security(security.share())
 //   app.before(vena.csrf_protect)
 //   app.before(vena.rate_limit)
+//
+// CSRF fails closed: a mutating request with no security store, a
+// weak/absent secret, or no valid token gets 403 — including login
+// POSTs with no session cookie yet (pre-session signed double-submit
+// token, see Context.csrf_token).
 //
 // Note: Blood's crypto is pre-alpha and unaudited upstream.
 
@@ -24,6 +31,10 @@ pub struct SecurityConfig {
     csrf_exempt: Vec<str> = [],
     rate_limit: u64 = 0,
     rate_window: u64 = 60,
+    // Trust x-forwarded-for / x-real-ip for rate-limit keys. Only
+    // enable behind a proxy that overwrites those headers; otherwise
+    // clients spoof them to dodge (or frame others into) limits.
+    trust_proxy: bool = false,
 }
 
 pub struct RateBucket {
@@ -34,10 +45,26 @@ pub struct RateBucket {
 pub struct SecurityStore {
     config: SecurityConfig,
     buckets: Map<str, RateBucket>,
+    // Pre-minted CSPRNG seeds for pre-session CSRF tokens.
+    pool: Vec<str> = [],
 }
 
-pub fn security_open(config: SecurityConfig) -> std.sync.Shared<std.sync.Mutex<SecurityStore>> {
-    std.sync.Shared.new_mutex(SecurityStore { config: config.clone(), buckets: Map.new<str, RateBucket>() })
+pub fn security_open(config: SecurityConfig) -> std.sync.Shared<std.sync.Mutex<SecurityStore>> needs { std.sys.Random } {
+    std.sync.Shared.new_mutex(SecurityStore { config: config.clone(), buckets: Map.new<str, RateBucket>(), pool: mint_pool(32) })
+}
+
+// Refill the pre-session CSRF seed pool when low (adapter hook via
+// App.refill_token_pools).
+pub fn security_refill(store: std.sync.Shared<std.sync.Mutex<SecurityStore>>) needs { std.sys.Random } {
+    let have: u64 = std.sync.Shared.with_mutex(store, { mut s => s.pool.len() })
+    if have >= 16 { return }
+    let fresh: Vec<str> = mint_pool(64 - have)
+    if fresh.is_empty() { return }
+    std.sync.Shared.with_mutex(store, { mut s =>
+        for seed in fresh {
+            s.pool.push(seed.clone())
+        }
+    })
 }
 
 // Wall clock for adapters/mains (needs the Clock service at the root).
@@ -48,34 +75,107 @@ pub fn unix_now() -> u64 needs { std.sys.Clock } {
 }
 
 // --- CSRF ---------------------------------------------------------------
-// Token is derived per session: blake3(secret || ":" || session_token).
-// Rotating the session (login / privilege change) rotates the CSRF token.
+// With a session: token = blake3("csrf:" || secret || ":" || session).
+// Rotating the session (login / privilege change) rotates the token.
+// Without a session (login form): signed double-submit token
+// "seed.mac" where seed is a pre-minted CSPRNG value and
+// mac = blake3("csrf-anon:" || secret || ":" || seed). The form and
+// the vena_csrf cookie carry the same token; a cross-site attacker
+// can neither read the cookie nor forge the MAC.
+
+priv fn csrf_secret_ok(secret: str) -> bool {
+    secret.len() >= 16
+}
 
 pub fn csrf_token_for(secret: str, session_token: str) -> str {
+    if !csrf_secret_ok(secret) || session_token.is_empty() { return "" }
     let material: str = "csrf:${secret}:${session_token}"
     std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))
 }
 
+priv fn anon_csrf_mac(secret: str, seed: str) -> str {
+    let material: str = "csrf-anon:${secret}:${seed}"
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))
+}
+
+priv fn is_hex64(text: str) -> bool {
+    if text.len() != 64 { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        let digit: bool = b >= 48 && b <= 57
+        let lower: bool = b >= 97 && b <= 102
+        if !digit && !lower { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn anon_csrf_valid(secret: str, token: str) -> bool {
+    let parts = token.split(".")
+    if parts.len() != 2 { return false }
+    if !is_hex64(parts[0]) || !is_hex64(parts[1]) { return false }
+    const_time_eq(parts[1].clone(), anon_csrf_mac(secret, parts[0]))
+}
+
+// Current CSRF token for forms/JS. "" when there is no security
+// store, the secret is weak, or the seed pool is empty (fail
+// closed). With no session and no vena_csrf cookie yet, each call
+// mints a fresh pre-session token: capture it once and use the same
+// value for the form field and Response.with_csrf_token.
 pub fn Context.csrf_token(c: Context) -> str {
-    let session_token: str = c.cookie("vena_session") ?? return ""
     match c.security {
         .Some(store) => std.sync.Shared.with_mutex(store, { mut s =>
-            csrf_token_for(s.config.csrf_secret, session_token)
+            let secret: str = s.config.csrf_secret.clone()
+            if !csrf_secret_ok(secret) {
+                ""
+            } else {
+                let session_token: str = c.cookie("vena_session") ?? ""
+                if !session_token.is_empty() {
+                    csrf_token_for(secret, session_token)
+                } else {
+                    let existing: str = c.cookie("vena_csrf") ?? ""
+                    if anon_csrf_valid(secret, existing) {
+                        existing.clone()
+                    } else {
+                        let seed: str = try { s.pool.pop()? } catch { _ => "" }
+                        if seed.is_empty() {
+                            ""
+                        } else {
+                            "${seed}.${anon_csrf_mac(secret, seed)}"
+                        }
+                    }
+                }
+            }
         }),
-        .None => csrf_token_for("", session_token),
+        .None => "",
     }
 }
 
 // Hidden form field, Django {% csrf_token %} style.
 pub fn Context.csrf_field(c: Context) -> str {
-    "<input type=\"hidden\" name=\"_csrf\" value=\"${c.csrf_token()}\">"
+    c.csrf_field_with(c.csrf_token())
 }
 
-// Attach the token for JS clients: readable cookie + header. The session
-// cookie itself stays HttpOnly; this one is deliberately not.
+pub fn Context.csrf_field_with(c: Context, token: str) -> str {
+    let _ = c
+    "<input type=\"hidden\" name=\"_csrf\" value=\"${esc(cookie_value_clean(token))}\">"
+}
+
+// Attach the token for JS clients: readable cookie + header. The
+// session cookie itself stays HttpOnly; this one is deliberately
+// not. Secure by default; with_csrf_token_insecure is the explicit
+// plain-HTTP development opt-out.
 pub fn Response.with_csrf_token(move r: Response, token: str) -> Response {
-    let r1: Response = r.with_header("x-csrf-token", token.clone())
-    r1.with_header("set-cookie", "vena_csrf=${token}; Path=/; SameSite=Lax")
+    let clean: str = cookie_value_clean(token)
+    let r1: Response = r.with_header("x-csrf-token", clean.clone())
+    r1.with_header("set-cookie", "vena_csrf=${clean}; Path=/; Secure; SameSite=Lax")
+}
+
+pub fn Response.with_csrf_token_insecure(move r: Response, token: str) -> Response {
+    let clean: str = cookie_value_clean(token)
+    let r1: Response = r.with_header("x-csrf-token", clean.clone())
+    r1.with_header("set-cookie", "vena_csrf=${clean}; Path=/; SameSite=Lax")
 }
 
 priv fn const_time_eq(a: str, b: str) -> bool {
@@ -99,43 +199,102 @@ priv fn form_field(body: str, name: str) -> Option<str> {
     .None
 }
 
-// Before-middleware: safe methods pass; mutating methods must present the
-// session's CSRF token via x-csrf-token header or _csrf form field.
-// Paths under a csrf_exempt prefix pass (e.g. bearer-token APIs).
-// Without a session cookie there is nothing to forge, so it passes —
-// pair with auth middleware for routes that require a session.
+// Normalize a path for exempt-prefix decisions: percent-decode,
+// backslash to slash, collapse empty segments, resolve "." and ".."
+// without escaping the root. "/api/../transfer", "//api//notes" and
+// "/%61pi/notes" all normalize before the prefix check, so encoding
+// or dot-segment tricks cannot smuggle a path into (or out of) an
+// exempt prefix.
+pub fn normalize_path(path: str) -> str {
+    let decoded: str = decode(path.clone())
+    let slashed: str = ""
+    let i: u64 = 0
+    while i < decoded.len() {
+        let b: u8 = decoded.byte(i)
+        if b == 92 {
+            slashed.push("/")
+        } else {
+            slashed.push(decoded[i..i + 1].clone())
+        }
+        i += 1
+    }
+    let segments: Vec<str> = []
+    for seg in slashed.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        } else if seg == ".." {
+            if segments.len() > 0 {
+                let _ = try { segments.pop()? } catch { _ => "" }
+            }
+        } else {
+            segments.push(seg.clone())
+        }
+    }
+    if segments.is_empty() { return "/" }
+    "/${std.text.join(segments, "/")}"
+}
+
+priv fn csrf_exempt_match(exempt: Vec<str>, path: str) -> bool {
+    let normalized: str = normalize_path(path)
+    for prefix in exempt {
+        if prefix.is_empty() { continue }
+        let want: str = normalize_path(prefix)
+        if want == "/" { return true }
+        if normalized == want || normalized.starts_with("${want}/") {
+            return true
+        }
+    }
+    false
+}
+
+// Before-middleware: safe methods pass; mutating methods must present
+// a valid token via x-csrf-token header or _csrf form field — the
+// session-derived token when a session cookie is present, otherwise
+// the signed pre-session token matching the vena_csrf cookie (login
+// CSRF). Paths under a csrf_exempt prefix pass (e.g. bearer-token
+// APIs). No security store or a weak secret fails closed with 403.
 pub fn csrf_protect(ctx: Context) -> Option<Response> {
     let method: Method = ctx.request.method
     if method == .Get || method == .Head || method == .Options {
         return .None
     }
-    let session_token: str = ctx.cookie("vena_session") ?? return .None
     let checked: (bool, str) = match ctx.security {
         .Some(store) => std.sync.Shared.with_mutex(store, { mut s =>
-            let exempt: bool = false
-            for prefix in s.config.csrf_exempt {
-                if ctx.request.path.starts_with(prefix) { exempt = true }
-            }
-            (exempt, s.config.csrf_secret.clone())
+            (csrf_exempt_match(s.config.csrf_exempt, ctx.request.path), s.config.csrf_secret.clone())
         }),
-        .None => (false, ""),
+        .None => return .Some(Response.error(403, "csrf protection is not configured")),
     }
     if checked.0 { return .None }
     let secret: str = checked.1.clone()
-    let expected: str = csrf_token_for(secret, session_token)
+    if !csrf_secret_ok(secret) {
+        return .Some(Response.error(403, "csrf secret is not configured"))
+    }
     let presented: str = ctx.header("x-csrf-token") ?? form_field(ctx.request.body, "_csrf") ?? ""
-    if const_time_eq(presented, expected) {
+    let session_token: str = ctx.cookie("vena_session") ?? ""
+    let ok: bool = if !session_token.is_empty() {
+        const_time_eq(presented, csrf_token_for(secret, session_token))
+    } else {
+        let cookie_token: str = ctx.cookie("vena_csrf") ?? ""
+        anon_csrf_valid(secret, cookie_token) && const_time_eq(presented, cookie_token)
+    }
+    if ok {
         return .None
     }
     .Some(Response.error(403, "csrf token mismatch"))
 }
 
 // --- Rate limiting ------------------------------------------------------
-// Fixed window per client key. Key: first x-forwarded-for entry, else
-// x-real-ip, else "unknown" (adapter may set these from the socket peer;
-// only trust them behind a proxy that overwrites them).
+// Fixed window per client key. Forwarded headers are only trusted
+// when SecurityConfig.trust_proxy is set (a proxy that overwrites
+// them); otherwise every client shares the "unknown" bucket rather
+// than letting clients pick their own key.
 
 pub fn Context.client_key(c: Context) -> str {
+    let trusted: bool = match c.security {
+        .Some(store) => std.sync.Shared.with_mutex(store, { mut s => s.config.trust_proxy }),
+        .None => false,
+    }
+    if !trusted { return "unknown" }
     let forwarded: str = c.header("x-forwarded-for") ?? ""
     if !forwarded.is_empty() {
         let first = forwarded.split(",")

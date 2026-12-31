@@ -145,15 +145,28 @@ Vena still loses / caveats:
   the spread above); medians of 3 are what is reported, and a
   quieter machine would move every number. At 200k+ rps the load
   generator itself is part of the ceiling.
-- **POST p99** (5.2 ms) is only level with Axum (5.7 ms) despite
-  the p50 lead — WAL commit + channel publish + job enqueue are
-  still in that path, and the baselines do less work per POST.
+- **POST p99** was only level with Axum (5.2 vs 5.7 ms) after the
+  second pass; the group-commit third pass below moves it clearly
+  ahead in paired same-session runs (p99 1.7–4.9 ms vs Axum
+  9.1–10.1 ms, box load permitting). Channel publish + job
+  enqueue are still in Vena's POST path; the baselines do less
+  work per POST.
 - **The VM table** above is pre-tuning history: there, notes
   list and RSS still showed Axum ahead (14.0k vs 9.1k; 10 vs
   19 MiB) and VM p99 under CPU contention was poor. The tuning
   pass was not re-measured on the VM.
-- **Cold start** trails Axum by ~1 ms on instabox (7 vs 6 ms),
-  inside measurement noise but consistently that way round.
+- **Cold start** now beats Axum's median on a restart of an
+  already-migrated database (the fifth pass below: paired
+  interleaved medians on instabox put Vena 0.14–0.38 ms ahead of
+  Axum across sessions, faster in 57–59 of 100 paired rounds in
+  the two 100-round sessions; the 7 vs 6 ms in the table is
+  `bench/run.py`'s 5 ms poll granularity). It still loses on a
+  fresh seeded database whose migration is not yet recorded:
+  Vena runs the migration write transaction (and the WAL
+  conversion sync) before answering health, work the Axum
+  baseline simply does not do — that gap narrowed from ~1.9 ms
+  to ~0.4 ms paired median in a quiet session, but it is not
+  closed.
 
 So: on this machine and method Vena is now the fastest and
 lightest of this set — with the variance, POST-tail, and
@@ -231,6 +244,313 @@ Known remaining costs, by design or language: handler responses
 are cloned once (stored handler fns return borrowed views in
 Blood) and the DB actor channel hops remain — the list endpoint
 now pays neither Row materialization nor per-row JSON encoding.
+
+
+Third pass (group commit, same day, later): POST tail. Paired
+Vena-vs-Axum runs on instabox `render` from `/var/tmp` (artifacts
+deleted after; Axum binary is the VM-built `bench/apps/axum`
+release binary, Vena built locally — same method otherwise:
+32 conns, 1 s warmup + 10 s, median of 3, WAL +
+`synchronous=NORMAL` explicit in both, `ACCESS_LOG=0
+DB_READERS=2`). The box was shared and load varied between runs
+(load average up to ~5.9 in the last one), so read these as
+paired comparisons, not absolutes:
+
+| Run | Vena POST | Axum POST |
+| --- | ---: | ---: |
+| post-only, quieter | **71,173 rps 0.31/1.67 ms** | 34,194 rps 0.57/9.09 ms |
+| all endpoints | **39,517 rps 0.45/4.93 ms** | 31,569 rps 0.59/10.05 ms |
+| post-only, load ~5.9 | **48,039 rps 0.29/2.23 ms** | 28,419 rps 0.53/34.71 ms |
+
+All-endpoint medians from the middle run (Vena vs Axum): health
+215,286 vs 132,996 rps (p99 0.75 vs 1.11 ms), home 207,728 vs
+129,283 (0.69 vs 1.18), notes 54,322 vs 31,622 (3.08 vs 3.74),
+RSS 7.7 vs 10.4 MiB, cold 9 vs 8 ms. Against the Axum row in the
+main table above (47,066 rps, p99 5.7 ms, measured earlier the
+same day on a quieter box) Vena's post-only run also wins both
+rps and p99. On the shared VM (~1.5 CPU quota) POST medians were
+Vena 22,299 rps p50 0.56 ms vs Axum 15,426 p50 1.16 ms, with
+p99 ~57 vs ~44 ms — VM p99 is quota-throttling noise for both
+and is not evidence either way; a later VM run under heavier
+load had both at ~61–63 ms p99 with Vena at 2x the rps.
+
+What changed:
+
+- **Group commit in the DB actor** (`vena-sqlite run_actor`):
+  write ops already queued when the actor wakes execute in one
+  `BEGIN IMMEDIATE` … `COMMIT` (cap 64) and replies go out only
+  after the commit succeeds. No batching timer — a lone write
+  keeps the plain autocommit path — and durability is unchanged:
+  a reply still means committed under the configured
+  `synchronous` mode; a failed batch commit rolls back and every
+  reply in it reports `ok=false`. Queued writers stop waiting
+  behind N separate WAL commits, which was the p99.
+- **Insert + read-back in one statement**: `insert_row` is now
+  `INSERT … RETURNING *` instead of insert + `select … where
+  id = ?` (one prepare/bind/step, no index lookup, no stale
+  `last_insert_rowid` read-back on failure).
+- **`wal_autocheckpoint=8192`** (~32 MiB WAL vs SQLite's
+  1000-page default): an autocheckpoint runs inside a committing
+  writer and syncs, so at the default it lands in the write p99
+  every ~1000 WAL pages. 8x rarer stall; cost is a larger WAL
+  file and longer crash-recovery replay. Durability unaffected.
+- **Durability is explicit config**: `synchronous=NORMAL` stays
+  the default everywhere (and in every bench app, set explicitly
+  in each app / `DB_SYNCHRONOUS` for Vena). `open_with(path,
+  "FULL")` / `run_pool_with(..., "FULL")` / example
+  `DB_SYNCHRONOUS=FULL` sync every commit — with group commit
+  that measured 12,445 rps, p50/p99 1.72/12.61 ms on instabox
+  (one fsync per batch instead of per request; without batching
+  FULL would be bounded by ~1/fsync). `"OFF"` exists only when
+  asked for by name; unknown names fall back to NORMAL, never
+  weaker.
+- Cold-start trims: migration fast path (already-migrated boots
+  do two reads, no write transaction), pending migrations apply
+  in one transaction, readers skip writer pragmas, example seed
+  check is `select id … limit 1`. Cold still trails Axum — see
+  the structural note under "Win/lose, honestly".
+
+Workspace tests after this pass: **105/105 green** (two new:
+explicit synchronous config incl. reconnect, and 32 queued
+`insert_row`s group-committed with exactly ids 1..32 returned).
+
+Fourth pass (adaptive workers + lazy readers, same day, later):
+cold start and idle footprint, without giving throughput back.
+Paired runs on instabox `render` from `/var/tmp` (artifacts
+deleted after; Vena before/after and the Axum binary built
+locally, same method otherwise: `ACCESS_LOG=0 DB_READERS=2`,
+32 conns, seeded 100-row DB). The box was shared with other
+build work during the endpoint runs (load average 5–11), so
+endpoint absolutes are well below the main table for every
+framework; read them as paired before/after, not absolutes.
+
+Cold start, spawn → first 200 on `/api/health`, tight poll
+(0.2 ms), interleaved spawns, median:
+
+| Run | Vena after | Axum | Vena before |
+| --- | ---: | ---: | ---: |
+| 20 spawns | 2.66 ms | 2.61 ms | 2.74 ms |
+| 20 spawns | 2.36 ms | 2.33 ms | 2.37 ms |
+| 30 spawns | 2.43 ms | 2.42 ms | 2.45 ms |
+
+So adaptive boot is a small, consistent median gain over the
+pre-pass shape and lands level with Axum (~2.4 ms both, well
+under the table's poll-granularity 6–7 ms), but it does not
+beat Axum's median. p90 was similar for all three
+(2.6–4.5 ms across runs, load permitting).
+
+Idle footprint is where the pass pays clearly: after one health
+check and 1 s idle, Vena-after held 8 threads / 4,972 KiB RSS
+vs Vena-before's 14 threads / 5,452 KiB; after a health+notes
+burst both converged (15 vs 14 threads, 6,056 vs 6,096 KiB) —
+the pool really does ramp to the same ceiling under load.
+
+Throughput regression check, paired A/B (6 alternating reps,
+1 s warmup + 5 s per endpoint, median; box load 7.6–9.3 during
+reps, runs vary widely — see caveat above):
+
+| Endpoint | Vena after | Vena before |
+| --- | ---: | ---: |
+| health | 108,159 rps p50/p99 0.13/0.78 ms | 107,852 rps 0.13/0.99 ms |
+| home | 104,381 rps 0.13/0.84 ms | 107,429 rps 0.13/0.99 ms |
+| notes | 32,702 rps 0.47/7.3 ms | 30,355 rps 0.49/26.2 ms |
+| post | 41,180 rps 0.33/4.3 ms | 40,528 rps 0.34/4.1 ms |
+
+No endpoint regresses beyond run-to-run noise (home −2.8%
+median with 36k–153k rps run spread and 18 transport errors in
+one load-spiked home run; the other three medians are ahead).
+A 3-round × 10 s run in the same session (median: after
+107k/109k/31k/39k vs before 110k/109k/33k/47k vs Axum
+87k/82k/22k/28k, RSS 8.1 vs 7.8 vs 10.4 MiB) agrees within its
+wider variance; its third round ran at load ~11 and is not
+evidence either way. Zero errors outside the one home run
+above. When the neighbouring build job finished mid-rep, one
+after-run showed the quieter-box ceiling again (notes
+84,049 rps, post 74,548 rps).
+
+What changed:
+
+- **Adaptive worker pool** (`vena-http`): `ServeConfig.workers`
+  is now the ceiling (0 = two per CPU, clamped 4..32) and
+  `min_workers` (default 0 = 1) is how many spawn at boot. The
+  pool grows toward the ceiling as *ready* connections queue —
+  freshly accepted or pipelined; idle keep-alive connections
+  handed back after a poll timeout do not count. Claims are
+  CAS-guarded on an inline atomic (grow by half the backlog, at
+  least one, per claim: a burst ramps 1 → 2 → 4 → 8), made by
+  the acceptor on connection bursts and by workers when load
+  arrives on already-open connections; one scaler task owns the
+  forks and blocks on an unbounded spawn-request channel (no
+  polling). Workers never retire. Steady state at the ceiling
+  costs one relaxed atomic load per request. `min_workers ==
+  workers` restores pre-spawning. Example env: `MIN_WORKERS`.
+- **Lazy reader pool** (`vena-sqlite run_pool`): no reader
+  connection opens at boot. The first read wakes the first
+  reader (opens its connection, answers that read, then loops);
+  further readers fork only when reads queue behind a busy
+  reader, up to the `readers` ceiling, each owning and closing
+  its own connection. Cost: one connection open on the first
+  read. `run_actor`/`run_actor_owned` now also need
+  `std.tasks.Tasks` (reader actors fork siblings; a plain writer
+  never does).
+
+Workspace tests after this pass: **108/108 green** (three new:
+worker plan/spawn-target, reader spawn-target, lazy reader pool
+ramping under a 24-read burst and shutting down cleanly).
+
+
+Fifth pass (cold start, same day, later): beat Axum's median on
+restart, narrow the fresh-database gap, keep health honest.
+Paired runs on instabox `render` from `/var/tmp` (artifacts
+deleted after; Vena before/after and Axum binaries built
+locally, `ACCESS_LOG=0 DB_READERS=2`, WAL + `synchronous=NORMAL`
+explicit in both). Cold start here is spawn → first 200 on
+`/api/health` with a 50 µs connect-retry poll, binaries
+interleaved with rotating order, process killed between spawns.
+Two database states, reported separately because they measure
+different work:
+
+- **Restart** (already-migrated DB reused across spawns — the
+  2.43 vs 2.42 ms definition from the fourth pass):
+
+  | Session | Vena after | Vena before | Axum | paired after−Axum |
+  | --- | ---: | ---: | ---: | ---: |
+  | 40 rounds, quiet (load ~0.1) | **2.03 ms** | 2.36 ms | 2.19 ms | −0.14 ms, faster 28/40 |
+  | 100 rounds, noisy | **2.90 ms** | 3.60 ms | 3.17 ms | −0.38 ms, faster 57/100 |
+  | 100 rounds, noisy, after/Axum only | **2.64 ms** | — | 2.85 ms | −0.25 ms, faster 59/100 |
+
+  Absolute medians move with host noise (the same binary
+  measured 2.03–2.90 ms across sessions); the paired,
+  interleaved comparison is the claim: Vena's median is now
+  clearly below Axum's on restart, where the fourth pass was
+  level (2.43 vs 2.42 ms).
+- **Fresh seeded** (100-row DB copy per spawn, migration not yet
+  recorded — `bench/run.py`'s cold shape): quiet-session
+  40-round medians Vena after 3.79 ms, before 5.60 ms, Axum
+  3.27 ms (paired after−Axum +0.40 ms); a later disk-noisy
+  60-round session measured 7.78 / 12.37 / 6.27 ms (paired
+  +1.71 ms). Vena still loses this shape: it converts the
+  database to WAL and commits the migration transaction before
+  health answers, syncs the Axum baseline never pays because it
+  runs no migrations and no seed check. The gap narrowed
+  roughly 4×, it did not close, and disk-sync latency on this
+  box dominates the absolute numbers.
+
+Idle footprint after one health check + 1 s: 7 threads /
+~4.9 MiB (fourth pass: 8 / 4,972 KiB).
+
+Throughput regression check, paired rotating reps (3 reps,
+1 s warmup + 5 s per endpoint, 32 connections, median; box load
+rose under the load generator itself):
+
+| Endpoint | Vena after | Vena before | Axum |
+| --- | ---: | ---: | ---: |
+| health | 207,552 rps p99 0.62 ms | 218,483 p99 0.71 | 115,063 p99 1.73 |
+| home | 202,593 p99 0.80 | 217,625 p99 0.68 | 128,559 p99 1.41 |
+| notes | **71,691** p99 1.18 | 61,322 p99 2.14 | 31,035 p99 3.88 |
+| post | **79,415** p99 1.70 | 51,703 p99 2.81 | 30,395 p99 10.56 |
+
+Zero transport errors. Health/home medians are within
+run-to-run noise of before (−5%/−7% with wide rep spread);
+notes/post medians are ahead. Nothing regresses beyond noise.
+
+What changed:
+
+- **Readiness-gated parallel boot** (`vena-http serve_gated`):
+  the listener binds and workers build their Apps immediately,
+  but nothing is accepted — health included — until the caller
+  notifies a `WaitFlag` gate; early connections wait in the
+  listen backlog. The example forks the server, then
+  opens/migrates/seeds the DB and starts the actor/pool on the
+  main task, and only then opens the gate, so HTTP setup and DB
+  initialization overlap without health ever answering before
+  every endpoint can be served. The gate is signalled even if
+  initialization fails (the actor's reconnect path owns
+  recovery, as in serial boot), and a bind failure exits
+  instead of hanging at the gate (verified).
+- **One SQLite open per process** (`vena-sqlite
+  run_pool_with_conn`): the pool adopts the connection boot
+  migrated/seeded on as its writer instead of close (a WAL
+  checkpoint) + reopen. Pass `db.share()`; the pool closes the
+  connection and releases that share, the caller releases its
+  own handle.
+- **Cheaper migrate + initialized probe**: `migrate` reads
+  applied names in one lightweight query (no `sqlite_master`
+  probe, no Row materialization) and applies pending migrations
+  as one exec batch in one transaction (rollback on failure,
+  tested). New `vena_sqlite.exists(db, sql, params)` is a
+  prepare+bind+one-step probe; the example's restart path is a
+  single `exists` verifying migration-recorded AND seed-present
+  before skipping schema construction entirely — anything else
+  takes the full migrate + seed path before the gate opens.
+- **Idle-aware worker claims + lazy scaler**: backlog counts
+  only ready connections no idle worker can take
+  (`pool_backlog`), so the cold-start first connection no longer
+  spawns a second worker to build a second App in contention
+  with the first response. The scaler task itself forks lazily
+  on the first spawn claim; a server that never grows never
+  pays for the thread.
+- **Lazy first reader, thread included**: the pool task itself
+  waits for the first read and becomes reader #1; no reader
+  thread exists at boot. Workers fork before the SSE task, and
+  the listening line prints from the SSE task instead of the
+  acceptor's path. `App.add`/`add_doc`/`page`/`before`/`after`
+  reserve route/page/hook capacity on first push (App build is
+  on the cold-start path, once per worker).
+
+Workspace tests after this pass: **110** (two new: `exists`
+probe + migrate batch rollback, pool adopting an already-open
+writer connection). The full-suite run on the shared VM went
+109/110 with the unrelated docs crypto test exceeding its 30 s
+default timeout under contention; that test passes alone with
+a longer timeout, so no clean one-shot full-suite green is
+claimed.
+
+Sixth pass (cold start, fresh seeded): Vena now beats Axum's
+median on both shapes. Same instabox method as the fifth pass
+(spawn -> first 200 on `/api/health`, 50 us connect-retry poll,
+interleaved rotating order, `ACCESS_LOG=0 DB_READERS=2`, WAL +
+`synchronous=NORMAL` both sides), 60 rounds per session:
+
+| Session | Shape | Vena | Axum | paired Vena-Axum |
+| --- | --- | ---: | ---: | ---: |
+| quiet | restart | **0.85 ms** | 0.96 ms | -0.12 ms, faster 55/60 |
+| quiet | fresh seeded | **1.39 ms** | 1.50 ms | -0.13 ms, faster 50/60 |
+| noisy | restart | **1.36 ms** | 1.50 ms | -0.08 ms, faster 38/60 |
+| noisy | fresh seeded | **2.75 ms** | 2.87 ms | -0.46 ms, faster 43/60 |
+
+Absolute medians move with disk-sync noise; the paired
+interleaved comparison is the claim. Fifth pass fresh seeded
+was 3.79 vs 3.27 ms (paired +0.40 ms).
+
+What changed:
+
+- **Deferred migration bookkeeping** (`vena-sqlite
+  run_actor_boot` / `run_pool_with_conn_boot`): when the schema
+  and seed already exist and only the migration record is
+  missing, that commit runs on the writer task before any write
+  is served — no write can observe the unrecorded state — while
+  health and WAL reads are not gated on it. Empty/absent schema
+  still migrates and seeds synchronously before the gate opens.
+  Verified end-to-end on a fresh seeded DB: health 200, POST
+  creates note 101, migration recorded, 101 rows.
+- **One-probe boot** (`vena_sqlite.query_i64s`): tracking-table
+  presence + seed presence in one prepare+step; restart pays
+  only the probe plus the recorded check. `migrate_applied` /
+  `migrate_applied_seed` report applied-vs-already and seed
+  inside the migration transaction.
+- **DB init overlaps everything**: `boot_db` forks before
+  session-pool minting, config parsing, listener bind, and App
+  construction; the gate still opens only after it returns and
+  the actor/pool starts.
+- **Pragma order**: `synchronous` is set before
+  `journal_mode=WAL`, so WAL conversion syncs under the
+  configured mode instead of SQLite's FULL default (profiled
+  ~0.4 ms on this box). Connections open `NOMUTEX` (externally
+  serialized by their `Shared<Mutex<...>>`).
+- **Session/CSRF token pools** mint in one CSPRNG draw sliced
+  into tokens instead of 32 separate draws. Their `Random`
+  wiring is propagated to the tests that open stores.
 
 ## Caveats
 

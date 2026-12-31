@@ -86,7 +86,7 @@ test "static path guards traversal" {
 test "serve config defaults" {
     let config = ServeConfig {}
     assert config.port == 3000
-    assert config.workers == 8
+    assert config.workers == 0
     assert config.access_log == true
     let quiet = ServeConfig { access_log: false }
     assert quiet.access_log == false
@@ -128,4 +128,132 @@ test "websocket upgrade helpers" {
     assert query_value(req, "topic") == "notes"
     // RFC 6455 sample key -> known accept value.
     assert ws_upgrade_head("dGhlIHNhbXBsZSBub25jZQ==").contains("sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+test "gzip compresses large compressible bodies only" {
+    let big: str = ""
+    let i: u64 = 0
+    while i < 100 {
+        big.push("{\"id\":1,\"title\":\"seeded note\",\"done\":false},")
+        i += 1
+    }
+    let big_len: u64 = big.len()
+    let resp = maybe_gzip(vena.Response.raw_json(200, move big))
+    assert resp.bytes.len() > 0
+    assert resp.bytes.len() < big_len
+    assert resp.headers[0].0 == "content-encoding"
+    assert resp.headers[0].1 == "gzip"
+    // Small bodies stay identity.
+    let small = maybe_gzip(vena.Response.raw_json(200, "{\"ok\":true}"))
+    assert small.bytes.len() == 0
+    assert small.body == "{\"ok\":true}"
+    let req = parse_request("GET / HTTP/1.1\r\naccept-encoding: br, GZip\r\n\r\n") ?? vena.Request.new(.Get, "/")
+    assert accepts_gzip(req)
+    let plain = parse_request("GET / HTTP/1.1\r\naccept-encoding: br\r\n\r\n") ?? vena.Request.new(.Get, "/")
+    assert !accepts_gzip(plain)
+}
+
+test "parse trims header value whitespace and keeps values intact" {
+    let req = parse_request("GET /x HTTP/1.1\r\nX-Key:   a:b:c  \r\ncontent-length:0\r\n\r\n") ?? vena.Request.new(.Get, "/fallback")
+    assert req.path == "/x"
+    assert req.headers[0].0 == "X-Key"
+    assert req.headers[0].1 == "a:b:c"
+}
+
+test "adaptive worker plan and spawn target" {
+    // Default: start with one worker, ceiling two per CPU clamped.
+    assert worker_plan(0, 0, 4) == (1, 8)
+    assert worker_plan(0, 0, 1) == (1, 4)
+    assert worker_plan(0, 0, 64) == (1, 32)
+    // Explicit ceiling, explicit floor, floor clamped to ceiling.
+    assert worker_plan(8, 0, 4) == (1, 8)
+    assert worker_plan(8, 8, 4) == (8, 8)
+    assert worker_plan(2, 99, 4) == (2, 2)
+    assert worker_plan(1, 0, 4) == (1, 1)
+    let config = ServeConfig {}
+    assert config.min_workers == 0
+    // No backlog or full pool: no growth.
+    assert worker_spawn_target(1, 0, 8) == 1
+    assert worker_spawn_target(8, 32, 8) == 8
+    // Burst ramps by half the backlog, capped at the ceiling.
+    assert worker_spawn_target(1, 1, 8) == 2
+    assert worker_spawn_target(1, 31, 8) == 8
+    assert worker_spawn_target(2, 4, 8) == 4
+    assert worker_spawn_target(4, 4, 8) == 6
+    assert worker_spawn_target(7, 4, 8) == 8
+    // Backlog counts only connections no idle worker can take:
+    // the cold-start first connection is not a backlog.
+    assert pool_backlog(0, 1) == 0
+    assert pool_backlog(1, 1) == 0
+    assert pool_backlog(1, 0) == 1
+    assert pool_backlog(32, 1) == 31
+    assert pool_backlog(4, 8) == 0
+}
+
+test "smuggling framing is rejected, never reinterpreted" {
+    // Duplicate Content-Length, same or conflicting.
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 2\r\ncontent-length: 2\r\n\r\n{}") is .None
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 2\r\ncontent-length: 44\r\n\r\n{}") is .None
+    assert head_is_bad("POST / HTTP/1.1\r\ncontent-length: 2\r\ncontent-length: 2\r\n\r\n{}")
+    assert content_length("POST / HTTP/1.1\r\ncontent-length: 2\r\ncontent-length: 2") == 0
+    // Transfer-Encoding in any form, with or without Content-Length.
+    assert parse_request("POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n") is .None
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n{}") is .None
+    assert split_request("POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\nGET /b HTTP/1.1\r\n\r\n") is .None
+    assert head_is_bad("POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n")
+    // Huge Content-Length saturates and is refused, never wraps.
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 18446744073709551615\r\n\r\n{}") is .None
+    assert head_is_bad("POST / HTTP/1.1\r\ncontent-length: 18446744073709551615\r\n\r\n")
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 1048577\r\n\r\n") is .None
+    // Non-decimal Content-Length values.
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 2, 2\r\n\r\n{}") is .None
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: +2\r\n\r\n{}") is .None
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 2x\r\n\r\n{}") is .None
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length:\r\n\r\n") is .None
+    // Obs-fold, space before colon, bare LF, duplicate Host.
+    assert parse_request("GET / HTTP/1.1\r\nx-key: a\r\n b\r\n\r\n") is .None
+    assert parse_request("GET / HTTP/1.1\r\nx-key : a\r\n\r\n") is .None
+    assert parse_request("GET / HTTP/1.1\nx-key: a\r\n\r\n") is .None
+    assert parse_request("GET / HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n") is .None
+    // Strict request line.
+    assert parse_request("GET / HTTP/1.2\r\n\r\n") is .None
+    assert parse_request("GET  / HTTP/1.1\r\n\r\n") is .None
+    assert parse_request("GET / \r\n\r\n") is .None
+    // Body must be exactly Content-Length in parse_request.
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 5\r\n\r\n{}") is .None
+    assert parse_request("POST / HTTP/1.1\r\ncontent-length: 1\r\n\r\n{}") is .None
+    // A well-formed pipelined pair still splits cleanly.
+    let ok = split_request("POST /a HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}GET /b HTTP/1.1\r\n\r\n")
+    assert ok is .Some(_)
+    assert !head_is_bad("POST /a HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}")
+}
+
+test "render strips CRLF injection from headers and content type" {
+    // Redirect Location carrying user input cannot split the response.
+    let resp = vena.Response.redirect("/next\r\nset-cookie: evil=1\r\n\r\n<h1>pwned</h1>")
+    let wire: str = render_response(resp, false)
+    assert !wire.contains("\r\nset-cookie: evil=1")
+    assert wire.contains("Location: /nextset-cookie: evil=1<h1>pwned</h1>\r\n")
+    // Invalid header names are dropped; framing headers are adapter-owned.
+    let resp2 = vena.Response.text(200, "ok")
+        .with_header("x-bad\r\ninjected: 1", "v")
+        .with_header("content-length", "9999")
+        .with_header("transfer-encoding", "chunked")
+        .with_header("x-good", "a\r\nb")
+    let wire2: str = render_response(resp2, false)
+    assert !wire2.contains("injected")
+    assert wire2.contains("content-length: 2\r\n")
+    assert !wire2.contains("9999")
+    assert !wire2.contains("transfer-encoding")
+    assert wire2.contains("x-good: ab\r\n")
+    // Content-Type injection is stripped too.
+    let resp3 = vena.Response.bytes(200, "text/html\r\nset-cookie: evil=1", [104u8, 105u8])
+    let wire3: str = render_head(resp3, false)
+    assert wire3.contains("content-type: text/htmlset-cookie: evil=1\r\n")
+    assert !wire3.contains("\r\nset-cookie:")
+    // SSE head gets the same treatment.
+    let head: str = render_sse_head([("x-note", "a\r\nset-cookie: evil=1"), ("bad name", "v")])
+    assert head.contains("x-note: aset-cookie: evil=1\r\n")
+    assert !head.contains("\r\nset-cookie:")
+    assert !head.contains("bad name")
 }

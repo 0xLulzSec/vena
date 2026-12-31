@@ -90,11 +90,12 @@ test "img_response honours w/h/fmt query and cache headers" {
         assert resp.headers.len() == 1 && resp.headers[0].0 == "Cache-Control"
         let meta = info(resp.bytes) ?? Info { width: 0, height: 0, channels: 0, format: "" }
         assert meta.width == 20 && meta.height == 20
-        let vena.Context { request, params, db, sessions, queue, db_actor, channels, admin, security, now } = move ctx
+        let vena.Context { request, params, db, sessions, queue, db_actor, db_readers, channels, admin, security, now } = move ctx
         match move db { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
         match move sessions { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
         match move queue { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
         match move db_actor { .Some(h) => std.sync.Sink.release(move h), .None => () }
+        match move db_readers { .Some(h) => std.sync.Sink.release(move h), .None => () }
         match move channels { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
         match move security { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
     }

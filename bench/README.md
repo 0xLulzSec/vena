@@ -23,9 +23,14 @@ framework order each round, and reports the median round plus cold
 start (spawn → first 200) and peak RSS of the process group.
 Results land in `bench/results-<label>.json`.
 
-Vena tuning knobs (env): `VENA_WORKERS` (default 8),
-`VENA_ACCESS_LOG` (default 1; production: 0), `VENA_DB_READERS`
-(default 0 = single DB actor; >0 = WAL reader pool).
+Vena tuning knobs (env): `VENA_WORKERS` (unset = adaptive
+ceiling, two per CPU), `VENA_MIN_WORKERS` (unset = start with 1
+worker and grow under load), `VENA_ACCESS_LOG` (default 1;
+production: 0),
+`VENA_DB_READERS` (default 0 = single DB actor; production: 2 =
+WAL reader pool), `VENA_DB_SYNCHRONOUS` (default `NORMAL` — the
+explicit durability mode every app in this bench runs; changing
+it changes the durability being measured, so label such runs).
 
 `setup-instabox.sh` is the same setup for the instabox `render`
 machine (system toolchains, `/var/tmp/vena-bench`).

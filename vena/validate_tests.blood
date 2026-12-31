@@ -38,17 +38,19 @@ priv fn doc_handler_page(ctx: Context) -> str {
 }
 
 test "sessions and password hashing" {
-    let store = sessions_open()
-    let token: str = session_create(store, 7, "test-secret")
-    assert token.len() == 64
-    assert session_user_id(store, token) == .Some(7)
-    assert session_delete(store, token)
-    assert session_user_id(store, token) is .None
-    std.sync.Shared.release_mutex(move store)
-    let hash: str = hash_password("correct horse", "salt-12345678")
-    assert hash.len() == 64
-    assert verify_password("correct horse", "salt-12345678", hash)
-    assert !verify_password("wrong", "salt-12345678", hash)
+    provide { std.sys.Host } {
+        let store = sessions_open()
+        let token: str = session_create(store, 7, "test-secret")
+        assert token.len() == 64
+        assert session_user_id(store, token) == .Some(7)
+        assert session_delete(store, token)
+        assert session_user_id(store, token) is .None
+        std.sync.Shared.release_mutex(move store)
+        let hash: str = hash_password("correct horse", "salt-12345678")
+        assert hash.len() == 64
+        assert verify_password("correct horse", "salt-12345678", hash)
+        assert !verify_password("wrong", "salt-12345678", hash)
+    }
 }
 
 priv fn ctx_db_handler(ctx: Context) -> Response {
@@ -70,15 +72,65 @@ test "ctx carries db handle" {
 }
 
 test "security and cors hooks" {
+    // No allowlist configured: no CORS grant, even with an Origin.
     let app = App.new()
     app.before(cors_preflight)
     app.after(security_headers)
     app.after(cors_headers)
     app.get("/api/x", doc_handler)
-    let resp = app.handle(move Request.new(.Get, "/api/x"))
-    assert resp.headers.contains(("x-content-type-options", "nosniff"))
-    assert resp.headers.contains(("access-control-allow-origin", "*"))
-    let pre = app.handle(move Request.new(.Options, "/api/x"))
-    assert pre.status == 204
+    let plain = app.handle(move Request.new(.Get, "/api/x"))
+    assert plain.headers.contains(("x-content-type-options", "nosniff"))
+    assert !plain.headers.contains(("access-control-allow-origin", "*"))
+    let origin_req = Request.new(.Get, "/api/x")
+    origin_req.headers.push(("origin", "https://evil.example.com"))
+    let denied = app.handle(move origin_req)
+    assert header_absent(denied, "access-control-allow-origin")
     app.close()
+    // Allowlisted origin is reflected exactly, with Vary: Origin.
+    let app2 = App.new()
+    app2.with_cors(["https://app.example.com"])
+    app2.before(cors_preflight)
+    app2.after(cors_headers)
+    app2.get("/api/x", doc_handler)
+    let ok_req = Request.new(.Get, "/api/x")
+    ok_req.headers.push(("origin", "https://app.example.com"))
+    let ok = app2.handle(move ok_req)
+    assert ok.headers.contains(("access-control-allow-origin", "https://app.example.com"))
+    assert ok.headers.contains(("vary", "Origin"))
+    let pre_req = Request.new(.Options, "/api/x")
+    pre_req.headers.push(("origin", "https://app.example.com"))
+    pre_req.headers.push(("access-control-request-method", "POST"))
+    let pre = app2.handle(move pre_req)
+    assert pre.status == 204
+    assert pre.headers.contains(("access-control-allow-origin", "https://app.example.com"))
+    // A different origin gets a preflight answer with no grant.
+    let bad_req = Request.new(.Options, "/api/x")
+    bad_req.headers.push(("origin", "https://evil.example.com"))
+    bad_req.headers.push(("access-control-request-method", "POST"))
+    let bad = app2.handle(move bad_req)
+    assert bad.status == 204
+    assert header_absent(bad, "access-control-allow-origin")
+    // "*" in the allowlist is literal, not a wildcard.
+    let star_req = Request.new(.Get, "/api/x")
+    star_req.headers.push(("origin", "*"))
+    assert header_absent(app2.handle(move star_req), "access-control-allow-origin")
+    app2.close()
+    // Explicit public opt-in is the only way to emit "*".
+    let app3 = App.new()
+    app3.cors_allow_any_public()
+    app3.before(cors_preflight)
+    app3.after(cors_headers)
+    app3.get("/api/x", doc_handler)
+    let pub_req = Request.new(.Get, "/api/x")
+    pub_req.headers.push(("origin", "https://any.example.com"))
+    let pub_resp = app3.handle(move pub_req)
+    assert pub_resp.headers.contains(("access-control-allow-origin", "*"))
+    app3.close()
+}
+
+priv fn header_absent(resp: Response, name: str) -> bool {
+    for pair in resp.headers {
+        if pair.0 == name { return false }
+    }
+    true
 }

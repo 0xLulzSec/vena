@@ -4,6 +4,6 @@ Package {
     entry: "vena_cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "vena", source: .Path { path: "../vena" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
+        Dep { name: "vena", source: .Path { path: "../vena" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
     ]
 }

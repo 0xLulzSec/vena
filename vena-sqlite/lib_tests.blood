@@ -8,7 +8,8 @@ test "sqlite crud and migration" {
     notes.text("title")
     notes.boolean("done")
     notes.timestamps()
-    assert migrate(db, [vena.Migration.create_table("create_notes", notes)])
+    assert migrate_applied(db, [vena.Migration.create_table("create_notes", notes)]) == 1
+    assert migrate_applied(db, [vena.Migration.create_table("create_notes", notes)]) == 0
     assert migrate(db, [vena.Migration.create_table("create_notes", notes)])
     let a: i64 = insert(db, "notes", [("title", .Text("first")), ("done", .Bool(false))])
     let b: i64 = insert(db, "notes", [("title", .Text("second 'quoted'")), ("done", .Bool(true))])
@@ -27,6 +28,75 @@ test "sqlite crud and migration" {
     }
 }
 
+test "sqlite exists probe and migrate batch rollback" {
+    provide { Sqlite } {
+    let db = open(":memory:")
+    // Missing table probes false, not an error.
+    assert !exists(db, "select 1 from notes limit 1", [])
+    let notes = vena.Table.new("notes")
+    notes.id()
+    notes.text("title")
+    assert migrate(db, [vena.Migration.create_table("create_notes", notes)])
+    assert !exists(db, "select 1 from notes limit 1", [])
+    assert insert(db, "notes", [("title", .Text("seed"))]) == 1
+    assert exists(db, "select 1 from notes limit 1", [])
+    assert query_i64s(db, "select 1, 2") == [1, 2]
+    assert query_i64s(db, "select 1 from missing_table").len() == 0
+    assert exists(db, "select 1 from vena_migrations where name = ? and exists (select 1 from notes limit 1)", [.Text("create_notes")])
+    assert !exists(db, "select 1 from notes where title = ?", [.Text("nope")])
+    // A failing pending migration rolls the whole batch back:
+    // neither its table nor its tracking row survives, and the
+    // already-applied migration is untouched.
+    let bad = vena.Migration { name: "bad_one", up: ["create table ghosts (id integer)", "insert into missing_table values (1)"], down: [] }
+    assert !migrate(db, [vena.Migration.create_table("create_notes", notes), bad])
+    assert !exists(db, "select 1 from sqlite_master where type = 'table' and name = 'ghosts'", [])
+    assert !exists(db, "select 1 from vena_migrations where name = 'bad_one'", [])
+    assert exists(db, "select 1 from vena_migrations where name = 'create_notes'", [])
+    assert count(db, "notes") == 1
+    close(db)
+    std.sync.Shared.release_mutex(move db)
+    }
+}
+
+test "reader pool adopts an already-open writer connection" {
+    provide { Sqlite, std.tasks.PoolTasks } {
+        let path: str = "/tmp/vena-pool-conn-test.db"
+        let db = open(path)
+        assert exec_sql(db, "drop table if exists notes")
+        assert exec_sql(db, "drop table if exists vena_migrations")
+        let notes = vena.Table.new("notes")
+        notes.id()
+        notes.text("title")
+        notes.boolean("done")
+        assert migrate(db, [vena.Migration.create_table("create_notes", notes)])
+        assert insert(db, "notes", [("title", .Text("boot")), ("done", .Bool(false))]) == 1
+        let reads = std.sync.Channel.new<vena.DbRequest>(128)
+        let writes = std.sync.Channel.new<vena.DbRequest>(128)
+        let read_sink = reads.sink()
+        let write_sink = writes.sink()
+        scope {
+            // Same connection boot migrated/seeded on: no reopen.
+            let pool = fork { run_pool_with_conn(reads, writes, db.share(), path, 2, "NORMAL") }
+            let found = pool_call(read_sink, write_sink, "find", 1, [])
+            assert found.rows.len() == 1 && found.rows[0].text("title") == "boot"
+            let added = pool_call(read_sink, write_sink, "insert", 0, [("title", .Text("pooled")), ("done", .Bool(true))])
+            assert added.id == 2
+            assert pool_call(read_sink, write_sink, "count", 0, []).count == 2
+            std.sync.Sink.release(move read_sink)
+            std.sync.Sink.release(move write_sink)
+            std.sync.Channel.close(reads)
+            std.sync.Channel.close(writes)
+            pool.join_ok()
+        }
+        std.sync.Channel.close_drain(move reads, { move request => reject(move request) })
+        std.sync.Channel.close_drain(move writes, { move request => reject(move request) })
+        // Pool closed the connection; caller releases its handle.
+        assert !handle_open(db)
+        close(db)
+        std.sync.Shared.release_mutex(move db)
+    }
+}
+
 test "sqlite injection is bound, not executed" {
     provide { Sqlite } {
     let db = open(":memory:")
@@ -41,10 +111,10 @@ test "sqlite injection is bound, not executed" {
     }
 }
 
-priv fn pool_call(sink: std.sync.Sink<vena.DbRequest>, op: str, id: i64, fields: Vec<(str, vena.DbValue)>) -> vena.DbReply {
+priv fn pool_call(read_sink: std.sync.Sink<vena.DbRequest>, write_sink: std.sync.Sink<vena.DbRequest>, op: str, id: i64, fields: Vec<(str, vena.DbValue)>) -> vena.DbReply {
     let reply_channel = std.sync.Channel.new<vena.DbReply>(1)
     let request = vena.DbRequest { op: op.clone(), table: "notes", id, fields: fields.clone(), column: "", value: .Null, reply: reply_channel.sink() }
-    let shared = std.sync.Sink.share(sink)
+    let shared = if is_read_op(op) { std.sync.Sink.share(read_sink) } else { std.sync.Sink.share(write_sink) }
     match shared.send(move request) {
         .Ok(_) => (),
         .Err(.Full { item }) => reject(move item),
@@ -66,33 +136,38 @@ test "reader pool routes reads and writes" {
         std.sync.Shared.release_mutex(move setup)
         assert is_read_op("find") && is_read_op("all") && is_read_op("where") && is_read_op("count")
         assert !is_read_op("insert") && !is_read_op("update") && !is_read_op("delete")
-        let requests = std.sync.Channel.new<vena.DbRequest>(128)
-        let sink = requests.sink()
+        let reads = std.sync.Channel.new<vena.DbRequest>(128)
+        let writes = std.sync.Channel.new<vena.DbRequest>(128)
+        let read_sink = reads.sink()
+        let write_sink = writes.sink()
         scope {
-            let pool = fork { run_pool(requests, path, 3) }
-            let a = pool_call(sink, "insert", 0, [("title", .Text("pooled")), ("done", .Bool(false))])
+            let pool = fork { run_pool(reads, writes, path, 3) }
+            let a = pool_call(read_sink, write_sink, "insert", 0, [("title", .Text("pooled")), ("done", .Bool(false))])
             assert a.id == 1
-            let b = pool_call(sink, "insert", 0, [("title", .Text("second")), ("done", .Bool(true))])
+            let b = pool_call(read_sink, write_sink, "insert", 0, [("title", .Text("second")), ("done", .Bool(true))])
             assert b.id == 2
-            let found = pool_call(sink, "find", 1, [])
+            let found = pool_call(read_sink, write_sink, "find", 1, [])
             assert found.rows.len() == 1 && found.rows[0].text("title") == "pooled"
-            let all_rows = pool_call(sink, "all", 0, [])
+            let all_rows = pool_call(read_sink, write_sink, "all", 0, [])
             assert all_rows.rows.len() == 2
-            let counted = pool_call(sink, "count", 0, [])
+            let counted = pool_call(read_sink, write_sink, "count", 0, [])
             assert counted.count == 2
-            let updated = pool_call(sink, "update", 1, [("done", .Bool(true))])
+            let updated = pool_call(read_sink, write_sink, "update", 1, [("done", .Bool(true))])
             assert updated.ok
-            let after = pool_call(sink, "find", 1, [])
+            let after = pool_call(read_sink, write_sink, "find", 1, [])
             assert after.rows[0].int("done") == 1
-            let deleted = pool_call(sink, "delete", 2, [])
+            let deleted = pool_call(read_sink, write_sink, "delete", 2, [])
             assert deleted.ok
-            assert pool_call(sink, "count", 0, []).count == 1
-            assert pool_call(sink, "ping", 0, []).ok
-            std.sync.Sink.release(move sink)
-            std.sync.Channel.close(requests)
+            assert pool_call(read_sink, write_sink, "count", 0, []).count == 1
+            assert pool_call(read_sink, write_sink, "ping", 0, []).ok
+            std.sync.Sink.release(move read_sink)
+            std.sync.Sink.release(move write_sink)
+            std.sync.Channel.close(reads)
+            std.sync.Channel.close(writes)
             pool.join_ok()
         }
-        std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
+        std.sync.Channel.close_drain(move reads, { move request => reject(move request) })
+        std.sync.Channel.close_drain(move writes, { move request => reject(move request) })
     }
 }
 
@@ -135,17 +210,17 @@ test "sqlite pool actor reconnects dead connection automatically" {
         let sink = requests.sink()
         scope {
             let actor = fork { let shared_db = db.share(); run_actor(requests, shared_db); std.sync.Shared.release_mutex(move shared_db) }
-            let inserted = pool_call(sink, "insert", 0, [("title", .Text("before death")), ("done", .Bool(false))])
+            let inserted = pool_call(sink, sink, "insert", 0, [("title", .Text("before death")), ("done", .Bool(false))])
             assert inserted.id == 1
             // Kill the actor's connection from outside.
             close(db)
             assert !ping(db)
             // Next request must transparently reconnect, not serve empty.
-            let found = pool_call(sink, "find", 1, [])
+            let found = pool_call(sink, sink, "find", 1, [])
             assert found.rows.len() == 1
             assert found.rows[0].text("title") == "before death"
             assert reconnect_count(db) >= 1
-            let pong = pool_call(sink, "ping", 0, [])
+            let pong = pool_call(sink, sink, "ping", 0, [])
             assert pong.ok
             std.sync.Sink.release(move sink)
             std.sync.Channel.close(requests)
@@ -154,5 +229,200 @@ test "sqlite pool actor reconnects dead connection automatically" {
         std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
         close(db)
         std.sync.Shared.release_mutex(move db)
+    }
+}
+
+test "sqlite select columns and insert_row" {
+    provide { Sqlite } {
+    let db = open(":memory:")
+    assert exec_sql(db, "create table notes (id integer primary key, title text, done boolean, created_at text)")
+    let row = insert_row(db, "notes", [("title", .Text("hello")), ("done", .Bool(true)), ("created_at", .Text("2026-01-01"))]) ?? vena.Row { fields: [] }
+    assert row.int("id") == 1
+    assert row.text("title") == "hello"
+    let rows = select(db, "notes", ["id", "title"])
+    assert rows.len() == 1
+    assert rows[0].fields.len() == 2
+    assert rows[0].text("title") == "hello"
+    // Repeated identical SQL reuses the prepared-statement cache;
+    // DDL through exec_sql invalidates it.
+    assert select(db, "notes", ["id", "title"]).len() == 1
+    assert exec_sql(db, "drop table notes")
+    assert exec_sql(db, "create table notes (id integer primary key, title text)")
+    assert insert(db, "notes", [("title", .Text("again"))]) == 1
+    assert select(db, "notes", ["id", "title"])[0].text("title") == "again"
+    close(db)
+    std.sync.Shared.release_mutex(move db)
+    }
+}
+
+test "sqlite list_json renders typed columns in one buffer" {
+    provide { Sqlite } {
+    let db = open(":memory:")
+    assert exec_sql(db, "create table notes (id integer primary key, title text, done boolean, score real, note text)")
+    let cols: Vec<vena.JsonColumn> = [.Int("id"), .Text("title"), .Bool("done"), .Real("score"), .Text("note")]
+    assert list_json(db, "notes", cols) == "[]"
+    let _ = insert(db, "notes", [("title", .Text("a \"quoted\" \\ title")), ("done", .Bool(true)), ("score", .Real(1.5)), ("note", .Null)])
+    let _ = insert(db, "notes", [("title", .Text("plain")), ("done", .Bool(false)), ("score", .Real(2.0)), ("note", .Text("hi"))])
+    let json: str = list_json(db, "notes", cols)
+    assert json == "[{\"id\":1,\"title\":\"a \\\"quoted\\\" \\\\ title\",\"done\":true,\"score\":1.5,\"note\":null},{\"id\":2,\"title\":\"plain\",\"done\":false,\"score\":2.0,\"note\":\"hi\"}]"
+    // Same output through the materialized-rows renderer.
+    assert vena.rows_to_json(select(db, "notes", ["id", "title", "done", "score", "note"]), cols) == json
+    assert is_read_op("list_json")
+    close(db)
+    std.sync.Shared.release_mutex(move db)
+    }
+}
+
+
+test "sqlite synchronous mode is explicit config" {
+    provide { Sqlite } {
+    assert synchronous_mode("NORMAL") == "NORMAL"
+    assert synchronous_mode("full") == "FULL"
+    assert synchronous_mode("EXTRA") == "EXTRA"
+    assert synchronous_mode("off") == "OFF"
+    // Unknown names never weaken durability below the default.
+    assert synchronous_mode("turbo") == "NORMAL"
+    assert synchronous_mode("") == "NORMAL"
+    let path: str = "/tmp/vena-sync-test.db"
+    let db = open_with(path, "FULL")
+    assert exec_sql(db, "drop table if exists notes")
+    assert exec_sql(db, "create table notes (id integer primary key, title text)")
+    // pragma synchronous: 0=OFF 1=NORMAL 2=FULL 3=EXTRA
+    assert query(db, "pragma synchronous", [])[0].int("synchronous") == 2
+    assert query(db, "pragma journal_mode", [])[0].text("journal_mode") == "wal"
+    // The configured mode survives reconnect.
+    close(db)
+    assert ensure_healthy(db)
+    assert query(db, "pragma synchronous", [])[0].int("synchronous") == 2
+    close(db)
+    std.sync.Shared.release_mutex(move db)
+    let normal = open(path)
+    assert query(normal, "pragma synchronous", [])[0].int("synchronous") == 1
+    close(normal)
+    std.sync.Shared.release_mutex(move normal)
+    }
+}
+
+test "sqlite actor group-commits queued writes" {
+    provide { Sqlite, std.tasks.PoolTasks } {
+        let path: str = "/tmp/vena-group-commit-test.db"
+        let setup = open(path)
+        assert exec_sql(setup, "drop table if exists notes")
+        assert exec_sql(setup, "create table notes (id integer primary key, title text, done boolean)")
+        close(setup)
+        std.sync.Shared.release_mutex(move setup)
+        let requests = std.sync.Channel.new<vena.DbRequest>(128)
+        let sink = requests.sink()
+        scope {
+            let db = open_with(path, "FULL")
+            let actor = fork { let shared_db = db.share(); run_actor(requests, shared_db); std.sync.Shared.release_mutex(move shared_db) }
+            // Queue 32 insert_row requests without waiting for any
+            // reply: the actor group-commits what is queued, and
+            // every reply must still carry its own committed row.
+            let reply_channels: Vec<std.sync.Channel<vena.DbReply>> = []
+            let i: u64 = 0
+            while i < 32 {
+                let reply_channel = std.sync.Channel.new<vena.DbReply>(1)
+                let request = vena.DbRequest { op: "insert_row", table: "notes", fields: [("title", .Text("batch ${i}")), ("done", .Bool(false))], reply: reply_channel.sink() }
+                let shared = std.sync.Sink.share(sink)
+                match shared.send(move request) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => reject(move item),
+                    .Err(.Closed { item }) => reject(move item),
+                }
+                std.sync.Sink.release(move shared)
+                reply_channels.push(move reply_channel)
+                i += 1
+            }
+            let seen: u64 = 0
+            let ids_sum: i64 = 0
+            for reply_channel in move reply_channels {
+                let reply: vena.DbReply = try { reply_channel.recv()? } catch { _ => vena.DbReply { id: 0, rows: [], ok: false, count: 0 } }
+                assert reply.ok && reply.rows.len() == 1
+                assert reply.rows[0].text("title").starts_with("batch ")
+                ids_sum += reply.rows[0].int("id")
+                seen += 1
+                std.sync.Channel.close_drain(move reply_channel, { move _r => () })
+            }
+            assert seen == 32
+            // Ids are exactly 1..32 in some reply order: no lost,
+            // duplicated or phantom rows from the batch.
+            assert ids_sum == 528
+            let counted = pool_call(sink, sink, "count", 0, [])
+            assert counted.count == 32
+            // A lone write after the batch still works (autocommit).
+            let single = pool_call(sink, sink, "insert_row", 0, [("title", .Text("solo")), ("done", .Bool(true))])
+            assert single.rows.len() == 1 && single.rows[0].int("id") == 33
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.close(requests)
+            actor.join_ok()
+            close(db)
+            std.sync.Shared.release_mutex(move db)
+        }
+        std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
+    }
+}
+
+test "lazy reader spawn target" {
+    assert reader_spawn_target(1, 0, 2) == 1
+    assert reader_spawn_target(2, 16, 2) == 2
+    assert reader_spawn_target(1, 1, 4) == 2
+    assert reader_spawn_target(1, 31, 4) == 4
+    assert reader_spawn_target(2, 4, 8) == 4
+}
+
+test "lazy reader pool ramps under read burst and shuts down" {
+    provide { Sqlite, std.tasks.PoolTasks } {
+        let path: str = "/tmp/vena-lazy-reader-test.db"
+        let setup = open(path)
+        assert exec_sql(setup, "drop table if exists notes")
+        assert exec_sql(setup, "create table notes (id integer primary key, title text, done boolean)")
+        assert insert(setup, "notes", [("title", .Text("lazy")), ("done", .Bool(false))]) == 1
+        close(setup)
+        std.sync.Shared.release_mutex(move setup)
+        let reads = std.sync.Channel.new<vena.DbRequest>(128)
+        let writes = std.sync.Channel.new<vena.DbRequest>(128)
+        let read_sink = reads.sink()
+        let write_sink = writes.sink()
+        scope {
+            let pool = fork { run_pool(reads, writes, path, 4) }
+            // Queue 24 reads without waiting: the first wakes the
+            // lazy first reader, the backlog claims siblings up to
+            // the ceiling, and every reply must still arrive.
+            let reply_channels: Vec<std.sync.Channel<vena.DbReply>> = []
+            let i: u64 = 0
+            while i < 24 {
+                let reply_channel = std.sync.Channel.new<vena.DbReply>(1)
+                let request = vena.DbRequest { op: "all", table: "notes", reply: reply_channel.sink() }
+                let shared = std.sync.Sink.share(read_sink)
+                match shared.send(move request) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => reject(move item),
+                    .Err(.Closed { item }) => reject(move item),
+                }
+                std.sync.Sink.release(move shared)
+                reply_channels.push(move reply_channel)
+                i += 1
+            }
+            let seen: u64 = 0
+            for reply_channel in move reply_channels {
+                let reply: vena.DbReply = try { reply_channel.recv()? } catch { _ => vena.DbReply { id: 0, rows: [], ok: false, count: 0 } }
+                assert reply.ok && reply.rows.len() == 1 && reply.rows[0].text("title") == "lazy"
+                seen += 1
+                std.sync.Channel.close_drain(move reply_channel, { move _r => () })
+            }
+            assert seen == 24
+            // Writes still serialize on the writer after the ramp.
+            let inserted = pool_call(read_sink, write_sink, "insert", 0, [("title", .Text("after")), ("done", .Bool(true))])
+            assert inserted.id == 2
+            assert pool_call(read_sink, write_sink, "count", 0, []).count == 2
+            std.sync.Sink.release(move read_sink)
+            std.sync.Sink.release(move write_sink)
+            std.sync.Channel.close(reads)
+            std.sync.Channel.close(writes)
+            pool.join_ok()
+        }
+        std.sync.Channel.close_drain(move reads, { move request => reject(move request) })
+        std.sync.Channel.close_drain(move writes, { move request => reject(move request) })
     }
 }

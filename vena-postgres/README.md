@@ -17,9 +17,10 @@ std sockets, no libpq. (TLS uses Blood's `tls.awslc` backend via FFI.)
   `sslrootcert` is a PEM CA file; empty uses the system roots.
   `sslservername` overrides SNI/name checking (default: host).
   `conn.tls` reports whether the connection is encrypted.
-- Reader pool: `run_pool(requests, config, readers)` opens one writer
-  + N reader connections and routes read ops (find/all/where/count)
-  round-robin to readers, writes to the writer.
+- Reader pool: `run_pool(reads, writes, config, readers)` opens one
+  writer + N reader connections; handlers send read ops straight to
+  the readers' shared channel (`app.with_db_readers(reads.sink())`),
+  writes to the writer — no router hop.
 
 Setup: grant `allow_ffi: true` on the `vena_postgres` dep edge, add a
 direct `tls.awslc` dep (same caps), and provide the TLS layers at the
@@ -39,8 +40,9 @@ provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks,
     }
     let _ = vena_postgres.migrate(mut conn, [migration])
     // fork vena_postgres.run_actor(requests, move conn), or
-    // fork vena_postgres.run_pool(requests, config, 4) for a pool;
-    // wire the sink into the app with app.with_db_actor(sink).
+    // fork vena_postgres.run_pool(reads, writes, config, 2) for a
+    // pool; wire app.with_db_actor(writes.sink()) and
+    // app.with_db_readers(reads.sink()).
 }
 ```
 

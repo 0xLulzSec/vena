@@ -4,8 +4,8 @@ Package {
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "vena", caps: [.Clock, .Fs, .Net], allow_ffi: true }
-        Dep { name: "vena_http", caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "vena", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "vena_http", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }

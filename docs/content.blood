@@ -156,9 +156,10 @@ priv fn user(ctx: vena.Context) -&gt; str {
 <pre><code>app.before(require_key)              // .Some(response) short-circuits
 app.after(stamp)                     // rewrite every response
 app.after(vena.security_headers)
+app.with_cors(["https://app.example.com"])
 app.before(vena.cors_preflight)
 app.after(vena.cors_headers)</code></pre>
-<p>After-hooks also run for short-circuited responses, so security and CORS headers are not skipped.</p>
+<p>After-hooks also run for short-circuited responses, so security and CORS headers are not skipped. CORS reflects only the exact origins listed in <code>with_cors</code>; a public credential-free API opts in to <code>*</code> explicitly with <code>app.cors_allow_any_public()</code>.</p>
 <h2>Static generation</h2>
 <pre><code>let pages: Vec&lt;(str, str)&gt; = app.prerender(["/", "/about", "/users/42"])
 vena.static_file_name("/")       // "index.html"
@@ -266,9 +267,9 @@ ctx.sqlite_delete("notes", id)</code></pre>
 <h2>Postgres</h2>
 <p><code>vena-postgres</code> is a pure-Blood wire-protocol driver: trust, cleartext, MD5, and SCRAM-SHA-256 auth; extended queries with bound parameters; hostname DNS; and <code>sslmode</code> <code>disable</code>/<code>prefer</code>/<code>require</code> with CA verification. It sits behind the same DB actor protocol, so handlers do not change when only the actor does.</p>
 <h2>Reader pools</h2>
-<pre><code>vena_sqlite.run_pool(requests, path, readers)
-vena_postgres.run_pool(requests, config, readers)</code></pre>
-<p>Reads round-robin to reader actors; writes go to the writer. SQLite readers use WAL with <code>query_only</code>. Pools do not yet health-check or reconnect automatically, and Postgres is IPv4-first.</p>
+<pre><code>vena_sqlite.run_pool(reads, writes, path, readers)
+vena_postgres.run_pool(reads, writes, config, readers)</code></pre>
+<p>Handlers send read ops straight to the readers' shared channel (<code>app.with_db_readers(reads.sink())</code>) — no router hop — and writes to the writer. SQLite readers use WAL with <code>query_only</code>. List endpoints can skip Row materialization entirely: <code>ctx.sqlite_list_json("notes", [.Int("id"), .Text("title"), .Bool("done")])</code> renders the JSON array in the driver, in one buffer.</p>
 "#,
         },
         Page {
@@ -281,7 +282,7 @@ vena_postgres.run_pool(requests, config, readers)</code></pre>
 <p class="lede">Django/Laravel-style defaults, expressed as explicit middleware and data in <code>Context</code>.</p>
 <h2>Sessions</h2>
 <pre><code>priv fn login(ctx: vena.Context) -&gt; vena.Response {
-    let token: str = ctx.create_session(user_id, "app-secret")
+    let token: str = ctx.create_session(user_id, "")
     vena.Response.raw_json(200, "{\"ok\":true}")
         .with_cookie("vena_session", token, 86400)
 }
@@ -292,7 +293,7 @@ priv fn me(ctx: vena.Context) -&gt; vena.Response {
         .None =&gt; vena.Response.error(401, "not logged in"),
     }
 }</code></pre>
-<p>Sessions are server-side and shared across workers. Cookies are HttpOnly with SameSite=Lax. Use <code>sessions_open_with_ttl</code> for expiry and <code>ctx.rotate_session(secret)</code> after login or privilege changes; the old token dies and CSRF material rotates with it.</p>
+<p>Sessions are server-side and shared across workers. Tokens are 32 bytes from the operating-system CSPRNG, pre-minted into a pool the adapter refills; an empty pool fails closed. Cookies are HttpOnly, Secure, and SameSite=Lax (an explicitly named insecure variant exists for plain-HTTP development). The default store expires sessions after 7 days. Rotate after login or privilege changes with <code>ctx.rotate_session("")</code>; the old token dies and CSRF material rotates with it.</p>
 <h2>Passwords</h2>
 <pre><code>let hash: str = vena.hash_password(password, salt)
 let ok: bool = vena.verify_password(password, salt, hash)</code></pre>
@@ -307,12 +308,13 @@ let ok: bool = vena.verify_password(password, salt, hash)</code></pre>
 app.with_security(security.share())
 app.before(vena.csrf_protect)
 app.before(vena.rate_limit)</code></pre>
-<p>Mutating requests need an <code>x-csrf-token</code> header or <code>_csrf</code> form field. Comparison is constant-time. Rate limiting is a fixed window per client key and returns <code>429</code> with <code>Retry-After</code>. Adapters stamp <code>ctx.now</code> on every request so expiry and windows use real time.</p>
+<p>Mutating requests need an <code>x-csrf-token</code> header or <code>_csrf</code> form field, compared in constant time. Protection fails closed: no security store, a secret under 16 characters, or an invalid token means 403 — including login posts before a session exists, which use a signed pre-session double-submit token from <code>ctx.csrf_token()</code>. Exempt prefixes match on the normalized path only. Rate limiting is a fixed window per client key, returns <code>429</code> with <code>Retry-After</code>, and trusts forwarded client headers only with <code>trust_proxy: true</code>. Adapters stamp <code>ctx.now</code> on every request so expiry and windows use real time.</p>
 <h2>Headers, CORS, and static files</h2>
 <pre><code>app.after(vena.security_headers)
+app.with_cors(["https://app.example.com"])
 app.before(vena.cors_preflight)
 app.after(vena.cors_headers)</code></pre>
-<p>Security headers include nosniff, frame denial, referrer policy, and a same-origin CSP. Static serving rejects <code>..</code> and <code>.</code> traversal segments.</p>
+<p>Security headers include nosniff, frame denial, referrer policy, and a same-origin CSP. CORS reflects only listed origins. Static serving rejects <code>..</code> and <code>.</code> traversal segments. Request framing refuses duplicate or non-decimal Content-Length, any Transfer-Encoding, obs-fold, and bare CR/LF with 400 and connection close; response rendering strips CR/LF from header values.</p>
 <h2>Queues</h2>
 <pre><code>ctx.enqueue("note-created", "{\"id\":42}")
 ctx.enqueue_delayed("send-email", payload, 60, 5)</code></pre>
@@ -369,7 +371,7 @@ vena.cluster_peer_serve_once(channels, 19177)</code></pre>
 <h2>HTTP/1.1</h2>
 <pre><code>vena_http.serve(vena_http.ServeConfig {
     port: 3000,
-    workers: 8,
+    workers: 0,   // adaptive: two per CPU
     static_dir: "public",
     static_prefix: "/public/",
 })?</code></pre>
@@ -497,8 +499,8 @@ vena_image.variants(bytes, [320, 640, 1280], .Jpeg, 82)</code></pre>
 PORT=3000 DB_PATH=/data/app.db ./dist/app</code></pre>
 <p>Static assets are served by the app itself. The SQLite file plus its <code>-wal</code> and <code>-shm</code> companions are state; back them up like any database file, preferably with SQLite-aware snapshots.</p>
 <h2>Fetch Vena as a package</h2>
-<pre><code>blood pkg add github:0xLulzSec/vena@v0.3.0 --path vena --name vena --caps Clock,Fs,Net --allow-ffi
-blood pkg add github:0xLulzSec/vena@v0.3.0 --path vena-http --name vena_http \
+<pre><code>blood pkg add github:0xLulzSec/vena@v0.4.0 --path vena --name vena --caps Clock,Fs,Net --allow-ffi
+blood pkg add github:0xLulzSec/vena@v0.4.0 --path vena-http --name vena_http \
   --caps Clock,Env,Fs,Net,Scheduler,Stdio --allow-ffi</code></pre>
 <p>Capability grants are explicit. Core <code>vena</code> needs Clock, Fs, and Net for cluster sockets and persistent queue files; adapters ask only for what they use.</p>
 <h2>TLS shape</h2>

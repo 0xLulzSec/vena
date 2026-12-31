@@ -91,7 +91,7 @@ priv fn login(ctx: vena.Context) -> vena.Response {
     if input.user_id <= 0 {
         return vena.Response.error(422, "user_id required")
     }
-    let token: str = ctx.create_session(input.user_id, "example-secret")
+    let token: str = ctx.create_session(input.user_id, "") // CSPRNG token; secret arg retained for compatibility
     let resp = vena.Response.raw_json(200, "{\"ok\":true}")
     resp.with_cookie("vena_session", token, 86400)
 }
@@ -141,6 +141,7 @@ pub fn build_app() -> vena.App {
     let app = vena.App.new()
     app.with_layout(layout)
     app.after(vena.security_headers)
+    app.with_cors(["http://localhost:3000"])
     app.before(vena.cors_preflight)
     app.after(vena.cors_headers)
     app.page("/", home)
@@ -184,19 +185,63 @@ pub layer ExampleApp(move db_actor: std.sync.Shared<std.sync.Mutex<std.sync.Sink
     }
 }
 
-pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, vena_sqlite.Sqlite } {
-        let db_path: str = std.sys.Env.var("DB_PATH") ?? "example.db"
-        let db = vena_sqlite.open(db_path)
+// Open + migrate/seed the database. Runs on its own task from
+// the first moment of boot (see main), overlapping session-pool
+// minting, config parsing, listener bind, and App construction;
+// the readiness gate still opens only after this returns and the
+// actor/pool is started, so health never answers early.
+priv fn boot_db(db_path: str, db_synchronous: str) -> (std.sync.Shared<std.sync.Mutex<vena.SqliteConn>>, str) needs { vena_sqlite.Sqlite } {
+    let db = vena_sqlite.open_with(db_path, db_synchronous)
+    // One probe reads both boot flags: migration
+    // tracking table present? and seed
+    // present? Restart (recorded) pays only this
+    // prepare+step — no applied-names read, no write
+    // transaction. Fresh seeded (notes present,
+    // migration unrecorded) pays a slim batch: create
+    // the tracking table and record the migration,
+    // seeding in the same transaction only if empty —
+    // the notes table already exists, so its CREATE is
+    // not re-parsed. Anything else (notes table absent:
+    // probe prepare fails) takes the full migrate+seed
+    // path. Seeding is a first-boot act: a database
+    // whose notes were all deleted is not reseeded.
+    // (The probe must not reference vena_migrations
+    // itself: SQLite resolves table names at prepare
+    // time, so a CASE guard does not save a missing
+    // table. Tracking-table presence is the flag; the
+    // recorded check below only runs when it exists.)
+    let probe: Vec<i64> = vena_sqlite.query_i64s(db, "select exists (select 1 from sqlite_master where type = 'table' and name = 'vena_migrations'), exists (select 1 from notes)")
+    let boot_sql: str = ""
+    if probe.len() == 2 && probe[0] == 0 && probe[1] == 1 {
+        // Schema and seed already present; only the migration
+        // record is missing. Defer that bookkeeping commit to
+        // the writer task (it runs before any write is served,
+        // so no write observes the unrecorded state) instead of
+        // gating health/reads on it.
+        boot_sql = "begin immediate; create table vena_migrations (name text primary key, applied_at text not null default ''); insert into vena_migrations (name) values ('create_notes'); commit;"
+    } else if probe.len() == 2 && probe[0] == 0 {
+        let _boot: bool = vena_sqlite.exec_sql(db, "begin immediate; create table vena_migrations (name text primary key, applied_at text not null default ''); insert into vena_migrations (name) values ('create_notes'); insert into notes (title, done) values ('seeded note', 0); commit;")
+    } else if probe.len() != 2 || !vena_sqlite.exists(db, "select 1 from vena_migrations where name = 'create_notes'", []) {
         let notes = vena.Table.new("notes")
         notes.id()
         notes.text("title")
         notes.boolean("done")
         notes.timestamps()
-        let _migrated: bool = vena_sqlite.migrate(db, [vena.Migration.create_table("create_notes", notes)])
-        if vena_sqlite.count(db, "notes") == 0 {
-            let _seed: i64 = vena_sqlite.insert(db, "notes", [("title", .Text("seeded note")), ("done", .Bool(false))])
-        }
+        let _boot: i64 = vena_sqlite.migrate_applied_seed(db, [vena.Migration.create_table("create_notes", notes)], "insert into notes (title, done) select 'seeded note', 0 where not exists (select 1 from notes)")
+    }
+    (db, boot_sql)
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, vena_sqlite.Sqlite } {
+        let db_path: str = std.sys.Env.var("DB_PATH") ?? "example.db"
+        // DB_SYNCHRONOUS: explicit durability mode (SQLite
+        // synchronous in WAL). Default NORMAL — synced at
+        // checkpoint, last transactions may roll back on power
+        // loss, never corruption. FULL syncs every commit (group
+        // commit amortizes it); OFF is benchmarks/demos only.
+        // See vena_sqlite.synchronous_mode.
+        let db_synchronous: str = std.sys.Env.var("DB_SYNCHRONOUS") ?? "NORMAL"
         // DB_READERS > 0: WAL reader pool — reads send straight to
         // the readers' shared channel, writes serialize on the
         // writer. 0 keeps the single DB actor (the read sink then
@@ -207,34 +252,60 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         let reads = std.sync.Channel.new<vena.DbRequest>(128)
         let sink = writes.sink()
         let read_sink = if readers > 0 { reads.sink() } else { writes.sink() }
+        // Boot overlaps HTTP setup with database initialization:
+        // the server task below binds the listener and forks
+        // workers that build their Apps while the main task
+        // opens/migrates/seeds the database and starts the DB
+        // actor/pool. serve_gated accepts nothing — health
+        // included — until main signals the gate after the DB is
+        // ready, so the first response of any kind still means
+        // every endpoint can be served; early connections simply
+        // wait in the listen backlog.
+        let gate = std.sync.WaitFlag.new()
+        scope {
+        let db_task = fork { boot_db(db_path.clone(), db_synchronous.clone()) }
         provide { ExampleApp(move std.sync.Shared.new_mutex(sink), move std.sync.Shared.new_mutex(read_sink), move vena.sessions_open(), move vena.queue_open(), move vena.channels_open()) } {
             let port_text: str = std.sys.Env.var("PORT") ?? "3000"
             let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
+            let config = vena_http.ServeConfig {
+                port,
+                // WORKERS unset = adaptive ceiling (two per CPU,
+                // vena-http); the pool starts at MIN_WORKERS
+                // (default 1) and grows under load.
+                workers: std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "0") ?? 0,
+                min_workers: std.num.parse_u64(std.sys.Env.var("MIN_WORKERS") ?? "0") ?? 0,
+                static_dir: "example/public",
+                static_prefix: "/public/",
+                // ACCESS_LOG=0 in production: one stderr write per
+                // request is a syscall on the hot path.
+                access_log: (std.sys.Env.var("ACCESS_LOG") ?? "1") != "0",
+                sse_heartbeat_ms: std.num.parse_u64(std.sys.Env.var("SSE_HEARTBEAT_MS") ?? "15000") ?? 15000,
+            }
             scope {
-                if readers > 0 {
-                    // The pool opens its own writer + reader
-                    // connections; the seed connection's cache is
-                    // dead weight from here on.
-                    vena_sqlite.close(db)
+                let server = fork {
+                    let _served = try { vena_http.serve_gated(config.clone(), gate)? } catch { _ => () }
                 }
+                let boot = db_task.join_ok()
+                let db = boot.0
+                let boot_sql: str = boot.1.clone()
                 let actor = fork {
                     if readers > 0 {
-                        vena_sqlite.run_pool(reads, writes, db_path.clone(), readers)
+                        // The pool adopts the connection boot just
+                        // migrated/seeded on as its writer: one
+                        // SQLite open per process, no close (WAL
+                        // checkpoint) + reopen. Readers open
+                        // lazily on first read.
+                        vena_sqlite.run_pool_with_conn_boot(reads, writes, db.share(), db_path.clone(), readers, db_synchronous.clone(), boot_sql.clone())
                     } else {
-                        vena_sqlite.run_actor(writes, db)
+                        vena_sqlite.run_actor_boot(writes, db, boot_sql.clone())
                     }
                 }
-                let _served = try { vena_http.serve(vena_http.ServeConfig {
-                    port,
-                    // WORKERS unset = adaptive (two per CPU, vena-http).
-                    workers: std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "0") ?? 0,
-                    static_dir: "example/public",
-                    static_prefix: "/public/",
-                    // ACCESS_LOG=0 in production: one stderr write
-                    // per request is a syscall on the hot path.
-                    access_log: (std.sys.Env.var("ACCESS_LOG") ?? "1") != "0",
-                    sse_heartbeat_ms: std.num.parse_u64(std.sys.Env.var("SSE_HEARTBEAT_MS") ?? "15000") ?? 15000,
-                })? } catch { _ => () }
+                // Signal even if initialization failed (the
+                // actor's reconnect path then owns recovery, as
+                // it did when boot was serial): the gate must
+                // never wait forever.
+                gate.notify_all()
+                server.join_ok()
                 std.sync.Channel.close(reads)
                 std.sync.Channel.close(writes)
                 actor.join_ok()
@@ -243,6 +314,8 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
                 vena_sqlite.close(db)
                 std.sync.Shared.release_mutex(move db)
             }
+            std.sync.WaitFlag.close(move gate)
         }
     }
+        }
 }

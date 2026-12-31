@@ -124,17 +124,91 @@ pub fn security_headers(ctx: Context, mut resp: Response) {
     resp.add_header("content-security-policy", "default-src 'self'")
 }
 
-// Permissive CORS for APIs: app.before(vena.cors_preflight) and
-// app.after(vena.cors_headers). Restrict origins in production by
-// writing your own hooks.
-pub fn cors_preflight(ctx: Context) -> Option<Response> {
-    if ctx.request.method == .Options {
-        let resp = Response.text(204, "")
-        return .Some(resp.with_header("access-control-allow-origin", "*").with_header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS").with_header("access-control-allow-headers", "content-type, authorization"))
+// CORS, allowlist-first: configure exact origins with
+// app.with_cors(["https://app.example.com"]) and attach
+// app.before(vena.cors_preflight) + app.after(vena.cors_headers).
+// Only listed origins are reflected (with Vary: Origin); anything
+// else gets no Access-Control-Allow-Origin, so browsers block it.
+// "*" in the allowlist is a literal origin value, never a wildcard.
+//
+// For a genuinely public, credential-free API, opt in explicitly
+// with app.cors_allow_any_public() — that, and only that, emits
+// Access-Control-Allow-Origin: *.
+pub fn App.with_cors(mut app: App, origins: Vec<str>) {
+    app.cors_origins = origins.clone()
+}
+
+pub fn App.with_cors_credentials(mut app: App, allow: bool) {
+    app.cors_allow_credentials = allow
+}
+
+pub fn App.cors_allow_any_public(mut app: App) {
+    app.cors_allow_any_public = true
+}
+
+priv fn cors_origin_ok(origin: str) -> bool {
+    if origin.is_empty() || origin == "null" { return false }
+    let i: u64 = 0
+    while i < origin.len() {
+        let b: u8 = origin.byte(i)
+        if b <= 32 || b == 127 || b == 44 { return false }
+        i += 1
     }
-    .None
+    true
+}
+
+// The Access-Control-Allow-Origin value for this request, or "".
+priv fn cors_allow_origin(ctx: Context) -> str {
+    let origin: str = ctx.header("origin") ?? return ""
+    if !cors_origin_ok(origin) { return "" }
+    if ctx.cors_allow_any_public && !ctx.cors_allow_credentials {
+        return "*"
+    }
+    for allowed in ctx.cors_origins {
+        if allowed == origin {
+            return origin.clone()
+        }
+    }
+    ""
+}
+
+pub fn cors_preflight(ctx: Context) -> Option<Response> {
+    if ctx.request.method != .Options {
+        return .None
+    }
+    // Only a real CORS preflight is intercepted; plain OPTIONS
+    // requests fall through to routing.
+    let origin: str = ctx.header("origin") ?? return .None
+    let _ = origin
+    let requested: str = ctx.header("access-control-request-method") ?? return .None
+    let _ = requested
+    let allow: str = cors_allow_origin(ctx)
+    let resp = Response.text(204, "")
+    if allow.is_empty() {
+        return .Some(resp.with_header("vary", "Origin"))
+    }
+    let out = resp.with_header("access-control-allow-origin", allow.clone())
+        .with_header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        .with_header("access-control-allow-headers", "content-type, authorization")
+        .with_header("access-control-max-age", "600")
+        .with_header("vary", "Origin")
+    if ctx.cors_allow_credentials && allow != "*" {
+        return .Some(out.with_header("access-control-allow-credentials", "true"))
+    }
+    .Some(out)
 }
 
 pub fn cors_headers(ctx: Context, mut resp: Response) {
-    resp.add_header("access-control-allow-origin", "*")
+    let allow: str = cors_allow_origin(ctx)
+    if allow.is_empty() {
+        if ctx.header("origin") is .Some(_) {
+            resp.add_header("vary", "Origin")
+        }
+        return
+    }
+    resp.add_header("access-control-allow-origin", allow.clone())
+    resp.add_header("vary", "Origin")
+    if ctx.cors_allow_credentials && allow != "*" {
+        resp.add_header("access-control-allow-credentials", "true")
+    }
 }

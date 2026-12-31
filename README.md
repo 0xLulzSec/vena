@@ -18,8 +18,10 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **103/103 green**
-> (`./scripts/fetch-sqlite.sh` once, then `blood test`). The bundled
+> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **119 tests**
+> (`./scripts/fetch-sqlite.sh` once, then `blood test`; the
+> docs crypto tests may need a longer `--timeout` on a loaded
+> machine). The bundled
 > example app — SSR pages, JSON API, SQLite
 > persistence, sessions, queues, SSE, WebSockets, OpenAPI, admin page —
 > compiles to a **~2.5 MB native binary** including the vendored SQLite
@@ -54,13 +56,18 @@ of your mistakes at compile time.
 - [The `vena` CLI](#the-vena-cli)
 - [Server configuration](#server-configuration)
 - [Example app tour](#example-app-tour)
+- [Working with other frameworks](#working-with-other-frameworks)
+- [Channels, LiveView, Postgres, and HTTPS](#channels-liveview-postgres-and-https)
+- [Security, templates, admin, islands](#security-templates-admin-islands)
+- [HTTP/2, pools, cluster, images](#http2-pools-cluster-images)
 - [Architecture and design rules](#architecture-and-design-rules)
 - [Repository layout](#repository-layout)
 - [Testing](#testing)
 - [Deployment](#deployment)
 - [Security notes](#security-notes)
-- [Known limits and roadmap](#known-limits-and-roadmap)
 - [Development status](#development-status)
+- [Benchmark](#benchmark)
+- [Known limits and roadmap](#known-limits-and-roadmap)
 - [Contributing](#contributing)
 - [Sponsors](#sponsors)
 - [License](#license)
@@ -89,8 +96,9 @@ Vena's bet is that Blood removes the trade-off:
    Dependencies (database, sessions, queue) travel as data inside the
    context; the framework releases them after each request.
 3. **Capability security.** Every Blood package declares what it may
-   touch (`caps: [.Net, .Fs, ...]`). The Vena core needs **zero**
-   capabilities. The HTTP adapter and SQLite driver ask for exactly
+   touch (`caps: [.Net, .Fs, ...]`). The Vena core declares only
+   `Clock`/`Fs`/`Net` (cluster sockets, queue files). The HTTP
+   adapter and SQLite driver ask for exactly
    what they use, and your app grants it explicitly.
 4. **Compile-time everything.** Routes, JSON schemas, validation
    entry points, and handler signatures are checked by the Blood
@@ -164,7 +172,8 @@ WebSocket client checks against the example app):
 - **Validation** — Laravel-style error bag, 422 JSON responses.
 - **OpenAPI 3.1** generated from the route table, plus a docs page.
 - **Auth/sessions** — server-side session store shared across workers,
-  HttpOnly cookies, argon2id password hashing.
+  32-byte CSPRNG session tokens, Secure HttpOnly cookies, argon2id
+  password hashing.
 - **Queues/jobs** — `ctx.enqueue(name, payload)`, FIFO job store.
 - **Realtime** — Server-Sent Events and WebSockets (pure-Blood SHA-1
   handshake, frame codec, ping/pong, per-route message handlers).
@@ -409,7 +418,7 @@ vena.Response.redirect("/login")             // 307
 vena.Response.bytes(200, "image/png", bytes) // binary
 vena.Response.sse(events)                    // text/event-stream
 resp.with_header("x-powered-by", "vena")
-resp.with_cookie("vena_session", token, 86400)  // HttpOnly, SameSite=Lax
+resp.with_cookie("vena_session", token, 86400)  // HttpOnly, Secure, SameSite=Lax
 ```
 
 Always escape user input interpolated into HTML with `vena.esc(text)`
@@ -549,7 +558,7 @@ Two hook kinds, registered in order:
 // before: return .Some(response) to short-circuit, .None to continue
 priv fn require_key(ctx: vena.Context) -> Option<vena.Response> {
     if ctx.request.path.starts_with("/api") && ctx.header("x-key") is .None {
-        return .Some(vena.Response.error(401, "missing x-key"))
+        return .Some(vena.Response.error(401, "x-key required"))
     }
     .None
 }
@@ -563,9 +572,15 @@ priv fn stamp(ctx: vena.Context, mut resp: vena.Response) {
 app.before(require_key)
 app.after(stamp)
 app.after(vena.security_headers)
+app.with_cors(["https://app.example.com"])  // exact origins only
 app.before(vena.cors_preflight)
 app.after(vena.cors_headers)
 ```
+
+CORS reflects only origins listed in `app.with_cors(...)`, with
+`Vary: Origin`. A genuinely public, credential-free API can opt in
+to `Access-Control-Allow-Origin: *` explicitly with
+`app.cors_allow_any_public()`; there is no permissive default.
 
 `before` hooks also run for pages and for `OPTIONS` preflight on known
 paths. `after` hooks run for short-circuited responses too, so
@@ -768,8 +783,12 @@ Driver-level API (for `main`, migrations, seeds, and tools — these
 need the `vena_sqlite.Sqlite` service provided at the root):
 
 ```blood
-vena_sqlite.open(path) -> Shared<Mutex<SqliteConn>>
+vena_sqlite.open(path) -> Shared<Mutex<SqliteConn>>   // synchronous=NORMAL
+vena_sqlite.open_with(path, "FULL")                   // explicit durability
+vena_sqlite.run_pool_with(reads, writes, path, readers, "FULL")
+vena_sqlite.run_pool_with_conn(reads, writes, db.share(), path, readers, "NORMAL")
 vena_sqlite.migrate(db, migrations) -> bool
+vena_sqlite.exists(db, sql, params) -> bool  // prepare+bind+one step, no Row
 vena_sqlite.exec_sql(db, sql) -> bool
 vena_sqlite.query(db, sql, params) -> Vec<Row>
 vena_sqlite.insert / find / all / where_eq / update / delete / count
@@ -783,9 +802,44 @@ Notes:
   for read-heavy apps: `vena_sqlite.run_pool(reads, writes, path, 2)`
   plus `app.with_db_readers(reads.sink())`. Handlers send read ops
   straight to the readers' shared channel (no router hop); writes
-  serialize on the writer. Page cache is capped at 512 KiB per
-  connection (`pragma cache_size=-512`); `vena_sqlite.release_memory`
-  returns it to the OS on demand.
+  serialize on the writer. Readers are lazy: no reader connection
+  or thread exists at boot — the pool task itself waits for the
+  first read and becomes reader #1 — and more fork only when
+  reads queue behind a busy reader, up to the pool size. Cold
+  start pays for the writer connection alone, at the cost of one
+  connection open on the first read. If boot already opened (and
+  migrated/seeded) a connection, hand it to the pool with
+  `run_pool_with_conn(reads, writes, db.share(), path, readers,
+  "NORMAL")` instead of closing and reopening it: one SQLite open
+  per process, no WAL checkpoint in the boot path. Page cache is
+  capped at 512 KiB per connection (`pragma cache_size=-512`);
+  `vena_sqlite.release_memory` returns it to the OS on demand.
+- **Group commit:** write ops already queued when the actor wakes
+  run in one transaction (`BEGIN IMMEDIATE` … `COMMIT`, cap 64)
+  and replies are sent only after that commit succeeds — the WAL
+  commit/sync/checkpoint cost is shared by the batch instead of
+  paid per request, which is the POST tail under concurrency.
+  There is no batching timer: a lone write takes the plain
+  autocommit path with no added latency, and durability is
+  unchanged (a reply still means committed under the configured
+  synchronous mode; a failed batch commit rolls back and every
+  reply in it reports `ok=false`). Insert + read-back
+  (`ctx.sqlite_insert_row`) is one `INSERT … RETURNING *`
+  statement, no second lookup by id.
+- **Durability is explicit config:** `synchronous=NORMAL` by
+  default (WAL synced at checkpoint; power loss can roll back the
+  last transactions, never corrupt). `vena_sqlite.open_with(path,
+  "FULL")` / `run_pool_with(..., "FULL")` sync every commit (group
+  commit amortizes the fsync); `"EXTRA"` adds directory syncs;
+  `"OFF"` removes syncing entirely (crash can corrupt — demos
+  only, only when asked for by name). Unknown names fall back to
+  NORMAL, never weaker. The example app exposes this as
+  `DB_SYNCHRONOUS` (default `NORMAL`). Connections also set
+  `wal_autocheckpoint=8192` (~32 MiB WAL, vs SQLite's 1000-page
+  default): an autocheckpoint runs inside a committing writer, so
+  the default lands in the write p99; the larger interval makes
+  that stall 8× rarer at the cost of a bigger WAL file and longer
+  crash-recovery replay. Durability is unaffected either way.
 - Boolean columns come back as integers (`0`/`1`) from SQLite; use
   `row.int("done")` or store booleans and compare accordingly. The
   example maps them back to JSON booleans.
@@ -794,9 +848,16 @@ Notes:
 
 ## Auth and sessions
 
-Server-side sessions, Laravel/Django style. The session store is
-shared across workers; tokens are BLAKE3 digests of
-`secret:user_id:counter`, delivered as an HttpOnly cookie.
+Server-side sessions. The session store is shared across workers;
+tokens are 32 bytes from the operating-system CSPRNG
+(`std.sys.Random`), hex-encoded and delivered as a Secure HttpOnly
+cookie. Tokens are never derived from the user id, a counter, or a
+caller-supplied secret. Because stored handler functions cannot
+carry the Random service, tokens are pre-minted into a pool where
+the service is available (store open, adapter dispatch) and
+handlers pop one; an empty pool fails closed with an empty token
+instead of issuing a weak one. The default store expires sessions
+after 7 days when the adapter supplies a clock.
 
 ```blood
 // wiring: app.with_sessions(sessions.share()) in the factory layer
@@ -804,7 +865,7 @@ shared across workers; tokens are BLAKE3 digests of
 priv fn login(ctx: vena.Context) -> vena.Response {
     let input = try { ctx.body_json<LoginInput>()? } catch { _ => LoginInput { user_id: 0 } }
     if input.user_id <= 0 { return vena.Response.error(422, "user_id required") }
-    let token: str = ctx.create_session(input.user_id, "app-secret")
+    let token: str = ctx.create_session(input.user_id, "")  // "" if no token available
     vena.Response.raw_json(200, "{\"ok\":true}")
         .with_cookie("vena_session", token, 86400)
 }
@@ -915,7 +976,8 @@ and a traversal guard (`..` and `.` segments are rejected):
 ```blood
 vena_http.ServeConfig {
     port: 3000,
-    workers: 0,   // 0 = adaptive: two workers per CPU (clamped 4..32)
+    workers: 0,   // 0 = adaptive ceiling: two per CPU (clamped 4..32),
+                  // grown into from min_workers under load
     static_dir: "public",
     static_prefix: "/public/",
 }
@@ -962,20 +1024,42 @@ vena — full-stack framework in pure Blood
 ```blood
 pub struct ServeConfig {
     port: u16 = 3000,
-    workers: u64 = 0,   // 0 = adaptive: two per CPU, clamped 4..32
+    workers: u64 = 0,      // ceiling; 0 = two per CPU, clamped 4..32
+    min_workers: u64 = 0,  // spawned at boot; 0 = 1, grows under load
     static_dir: str = "",
     static_prefix: str = "/public/",
 }
 
 vena_http.serve(config)        // concurrent worker pool, AppFactory
+vena_http.serve_gated(config, gate)  // bind + build Apps now, accept on gate notify
 vena_http.serve_app(app, config)  // sequential single-app server (tests/tools)
 ```
 
 Server behavior:
 
-- Workers pull connections from a bounded channel (capacity
-  `workers * 16`); excess connections are closed rather than queued
-  unboundedly.
+- The worker pool is adaptive: it boots with `min_workers`
+  workers (default 1, so cold start builds one App, not eight)
+  and grows toward the `workers` ceiling as ready connections
+  queue up beyond the idle workers — the first connection of a
+  cold start is not a backlog and does not spawn a second App
+  build. Claims are made by the acceptor on connection bursts
+  and by workers when load arrives on already-open keep-alive
+  connections; one scaler task forks the claimed workers and
+  itself forks lazily on the first claim. Idle keep-alive
+  connections do not grow the pool, and workers never retire
+  once spawned. Set `min_workers == workers` to pre-spawn the
+  whole pool. Workers pull connections from a bounded channel
+  (capacity `max(256, workers * 64)`); excess connections are
+  closed rather than queued unboundedly.
+- `serve_gated(config, gate)` overlaps boot initialization with
+  HTTP setup without lying about readiness: the listener binds
+  and workers build their Apps immediately, but nothing is
+  accepted — health checks included — until the caller calls
+  `gate.notify_all()` (`std.sync.WaitFlag`); early connections
+  wait in the listen backlog. Signal even if initialization
+  fails, or the server waits at the gate forever. The example
+  app forks the gated server, then opens/migrates/seeds SQLite
+  and starts the DB pool, then opens the gate.
 - Keep-alive with pipelining; up to 100 requests per connection;
   `connection: close` and HTTP/1.0 semantics honored.
 - Request size cap 1 MiB. Bad requests get JSON 400.
@@ -1001,8 +1085,8 @@ Server behavior:
 | `GET /api/health` | Typed JSON response |
 | `GET /api/notes` | List notes from SQLite |
 | `POST /api/notes` | Validation (422 error bag), insert, enqueue job, 201 |
-| `GET /api/notes/{id}` | Fetch one, 404 JSON when missing |
-| `DELETE /api/notes/{id}` | Delete, 404 when missing |
+| `GET /api/notes/{id}` | Fetch one, 404 JSON when absent |
+| `DELETE /api/notes/{id}` | Delete, 404 when absent |
 | `GET /api/openapi.json` | Generated OpenAPI 3.1 document |
 | `POST /api/login` | Create session, HttpOnly cookie |
 | `GET /api/me` | Session user or 401 |
@@ -1051,11 +1135,21 @@ OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
 
 ## Security, templates, admin, islands
 
-- **Sessions** expire (`sessions_open_with_ttl`) and rotate
-  (`ctx.rotate_session`); **CSRF** via `app.before(vena.csrf_protect)`
-  (header/form token, constant-time compare, exempt prefixes);
-  **rate limiting** via `app.before(vena.rate_limit)` (429 +
-  `Retry-After`). Adapters stamp `ctx.now` per request.
+- **Sessions** expire (`sessions_open_with_ttl`, 7 days by default)
+  and rotate (`ctx.rotate_session`); **CSRF** via
+  `app.before(vena.csrf_protect)` fails closed — no security store,
+  a secret under 16 characters, or an invalid token means 403 on
+  mutating requests, including login posts before a session exists
+  (signed pre-session double-submit token). Exempt prefixes match
+  on the normalized path only. **Rate limiting** via
+  `app.before(vena.rate_limit)` (429 + `Retry-After`) trusts
+  forwarded client headers only with `trust_proxy: true`. Adapters
+  stamp `ctx.now` per request and refill the CSPRNG token pools.
+- **HTTP framing** refuses request-smuggling shapes — duplicate or
+  non-decimal `Content-Length`, any `Transfer-Encoding`, obs-fold,
+  bare CR/LF, duplicate `Host` — with 400 and connection close, and
+  response rendering strips CR/LF and controls from header values
+  so handler input cannot split a response.
 - **Queues** support delays, exponential-backoff retries, and
   dead-lettering (`ctx.enqueue_delayed`, `queue_pop_at`,
   `queue_fail`).
@@ -1114,8 +1208,9 @@ Consequences that turned out to be features:
   requests over channels. One writer, no lock contention in handler
   code, natural backpressure via the bounded channel.
 - **Transport-agnostic core.** `App.handle(Request) -> Response` has
-  no socket or FFI dependency and needs zero capabilities. Adapters
-  (HTTP today; HTTP/2, test clients, prerenderers tomorrow) are thin.
+  no socket or FFI dependency; the core package declares only
+  `Clock`/`Fs`/`Net` (cluster sockets, queue files). Adapters
+  (HTTP/1.1, HTTP/2, TLS, test clients, prerenderers) are thin.
 - **Explicit everything.** No globals, no reflection, no runtime
   route discovery. If it is not registered, it does not exist; if it
   is registered wrong, it does not compile.
@@ -1126,12 +1221,18 @@ Package boundaries:
 vena          core: router, pages, middleware, validation, OpenAPI,
               auth/sessions, queues, SSE/WebSocket codec, data layer
               (schema/migrations/query builder/in-memory driver).
-              Zero dependencies, zero capabilities.
+              Zero dependencies; caps: Clock/Fs/Net only.
 vena-http     HTTP/1.1 adapter: worker pool, keep-alive, static
               assets, WebSocket upgrade loop. Pure Blood on std sockets.
+vena-http2    HTTP/2 adapter: h2c + HTTPS ALPN, streaming SSE.
+vena-tls      HTTPS / wss:// in the binary (TLS 1.3 via tls.awslc).
 vena-sqlite   SQLite driver: vendored amalgamation via FFI, migrations,
-              DB actor worker.
+              DB actor worker, lazy reader pool.
+vena-postgres Postgres wire-protocol driver, reader pool, TLS/IPv6.
+vena-image    Image resize/thumbnail/convert (vendored stb headers).
 vena-cli      the `vena` command: new / gen / dev / build.
+clients/      JS/TS client, typed client generator, framework adapters.
+docs/         Documentation site (Vena serving its own docs).
 example       full-feature demo app (SQLite-backed).
 demo-app      scaffold-generated proof app.
 ```
@@ -1146,25 +1247,41 @@ vena/                 framework core library
   auth.blood          sessions, cookies, argon2id passwords
   validate.blood      Validator, OpenAPI generation, security/CORS hooks
   queue.blood         jobs queue, SSE responses
+  queue_persist.blood persistent queue event log
   ws.blood            SHA-1, WebSocket accept key, frame codec
+  channels.blood      channels + presence
+  cluster.blood       cross-process channel fan-out
+  security.blood      CSRF, rate limiting, session expiry/rotation
+  template.blood      template components (escaped by default)
+  admin.blood         multi-model admin generator
+  islands.blood       islands hydration
   render.blood        static prerendering
   *_tests.blood       unit tests per module
 vena-http/            HTTP/1.1 server adapter + tests
+vena-http2/           HTTP/2 adapter (h2c + TLS ALPN) + tests
+vena-tls/             HTTPS / wss:// adapter + tests
 vena-sqlite/          SQLite driver + tests
   vendor/             sqlite3.c / sqlite3.h (public domain amalgamation)
+vena-postgres/        Postgres driver + tests
+vena-image/           image optimization + tests
+  vendor/             stb headers (public domain / dual MIT)
 vena-cli/             CLI (new/gen/dev/build) + codegen helpers
+clients/              JS/TS client + framework adapters
+docs/                 documentation site (a Vena app)
 example/              full-feature example app
 demo-app/             scaffold proof app
 workspace.blood       workspace members
 README.md             this file
+CHANGELOG.md          release history
+BENCHMARK.md          benchmark method and results
 CONTRIBUTING.md       contributor guide
-LICENSE               MIT (SQLite amalgamation is public domain)
+LICENSE               MIT (SQLite + stb vendored code: see License)
 ```
 
 ## Testing
 
 ```sh
-blood test              # whole workspace: 103 tests
+blood test              # whole workspace: 119 tests
 blood test vena         # core only
 blood test vena-http    # adapter: parsing, keep-alive rules, static guard
 blood test vena-sqlite  # driver CRUD, migrations, injection safety
@@ -1224,9 +1341,11 @@ apps without `vena-sqlite` are ~0.5 MB.
   password hashing (argon2id) and session tokens should be treated as
   experimental. `vena-tls` terminates TLS 1.3 in-process; a reverse
   proxy remains the conservative production shape.
-  Rate limiting, CSRF tokens, and session expiry/rotation are roadmap
-  items — do not expose an admin surface publicly without your own
-  auth middleware in front of it.
+  Rate limiting, CSRF tokens, and session expiry/rotation are
+  implemented (see [Security, templates, admin, islands]
+  (#security-templates-admin-islands)) but opt-in — do not expose an
+  admin surface publicly without your own auth middleware and the
+  admin guard in front of it.
 
 ## Development status
 
@@ -1247,26 +1366,31 @@ verified:
 
 ## Benchmark
 
-Identical endpoints vs Next.js, Nuxt, SvelteKit, Laravel, Django, FastAPI, Express, Fiber, Gin and Axum, 32 keep-alive connections, median of 3×10s, on a 4-vCPU instabox machine (see [BENCHMARK.md](BENCHMARK.md) for method, variance and caveats): after the list/RSS tuning pass Vena leads all four endpoints — `GET /api/health` 222k req/s, `GET /` 232k, `GET /api/notes` (100-row SQLite list as JSON) 77.7k vs Axum's 42.3k, `POST /api/notes` 61k — with the lowest RSS of the set (7.5 MiB vs Axum 10.5), in a 2.5 MB binary with 7 ms cold start. Production tuning: `ACCESS_LOG=0 DB_READERS=2`, adaptive workers. The docs site in `docs/` is Vena serving its own documentation.
+Identical endpoints vs Next.js, Nuxt, SvelteKit, Laravel, Django, FastAPI, Express, Fiber, Gin and Axum, 32 keep-alive connections, median of 3×10s, on a 4-vCPU instabox machine (see [BENCHMARK.md](BENCHMARK.md) for method, variance and caveats): after the list/RSS tuning pass Vena leads all four endpoints — `GET /api/health` 222k req/s, `GET /` 232k, `GET /api/notes` (100-row SQLite list as JSON) 77.7k vs Axum's 42.3k, `POST /api/notes` 61k — with the lowest RSS of the set (7.5 MiB vs Axum 10.5), in a 2.5 MB binary with 7 ms cold start. A group-commit pass then took the POST tail from level-with-Axum (p99 5.2 vs 5.7 ms) to clearly ahead in paired runs (71k req/s, p99 1.7 ms vs Axum 34k, 9.1 ms); an adaptive-worker pass (boot with one worker and no reader connections, grow under load) brought cold start level with Axum's minimal baseline (tight-poll medians 2.43 vs 2.42 ms), and a cold-start pass (readiness-gated parallel boot, one SQLite open per process, idle-aware worker claims, lazy scaler/reader threads) then put Vena's restart median clearly below Axum's in paired interleaved runs (2.03 vs 2.19 ms in a quiet 40-round session; paired −0.25…−0.38 ms across two noisy 100-round sessions, faster in 57–59/100 rounds) at 7 idle threads / ~4.9 MiB, with no throughput regression beyond noise — while a fresh, unmigrated database still trails Axum, because Vena commits the migration before health answers and the baseline runs none. See BENCHMARK.md. Production tuning: `ACCESS_LOG=0 DB_READERS=2`, adaptive workers. The docs site in `docs/` is Vena serving its own documentation.
 
 ## Known limits and roadmap
 
 Known limits today:
 
 - Apps can fetch Vena as a git-tagged package
-  (`blood pkg add github:0xLulzSec/vena@v0.2.1 --path vena`, same for
+  (`blood pkg add github:0xLulzSec/vena@v0.4.0 --path vena`, same for
   `vena-http`); the in-repo workspace remains the development setup.
-- SSE is batch-formatted. Channels/LiveView broadcast within one
-  process (no Redis/cluster fan-out yet); LiveView diffs are
-  whole-mount HTML patches, click events only. Islands hydrate
-  JS/TS components today; the placeholder/loader API is WASM-ready.
-- One DB connection behind each actor (SQLite or Postgres); no
-  reader pool yet. Postgres: IPv4/localhost, no TLS to the database.
-- WebSocket-over-TLS is not wired yet (plain HTTP WS is).
-- No image optimization yet; template components are Blood functions,
-  not a `{{ }}` template language.
-- Admin generator mounts one table per app config; guard it with
-  before-middleware (no built-in auth, pagination, or search yet).
+- Long-lived SSE push (HTTP/1.1 and streaming HTTP/2) drops slow
+  consumers rather than buffering without bound. Channels/LiveView
+  fan out across processes via cluster peer sync (no Redis
+  transport); LiveView diffs are per node id with form/input
+  binding. Islands hydrate JS/TS components today; the
+  placeholder/loader API is WASM-ready.
+- SQLite and Postgres both have reader pools behind the DB actor
+  protocol; Postgres supports hostname DNS, `sslmode` TLS, and
+  IPv6. Writes still serialize on one writer connection per actor.
+- WebSocket-over-TLS (`wss://`) is wired in `vena-tls`.
+- Image optimization (`vena-image`) outputs PNG/JPEG/BMP; there is
+  no WebP/AVIF encoding, EXIF orientation handling, or disk variant
+  cache yet. Template components are Blood functions, not a
+  `{{ }}` template language.
+- Admin is multi-model with guard, pagination, search, and 422
+  validation; it still needs your own auth in front of it.
 
 Roadmap, roughly in order:
 
@@ -1283,10 +1407,12 @@ optimization (`vena-image`), multi-model admin with guard/
 pagination/search/validation, LiveView per-node diffs + form/input
 binding.
 
-1. Long-lived SSE push; streaming HTTP/2 responses.
-2. Cluster heartbeat/TTL presence; queue compaction automation.
-3. WebP/AVIF encode; EXIF orientation; disk variant cache.
-4. Pool health-check/reconnect; IPv6 Postgres.
+Done in v0.4.0: long-lived SSE push, streaming HTTP/2 responses,
+WebSocket-over-TLS, cluster HMAC auth + heartbeat/TTL presence,
+pool health-check/reconnect, IPv6 Postgres.
+
+1. Queue compaction automation.
+2. WebP/AVIF encode; EXIF orientation; disk variant cache.
 
 ## Contributing
 
@@ -1329,6 +1455,10 @@ the roadmap above.
 
 MIT — see [LICENSE](LICENSE). The vendored SQLite amalgamation in
 `vena-sqlite/vendor/` is in the public domain (see sqlite.org). The
+vendored stb headers in `vena-image/vendor/` are public domain,
+dual-licensed MIT where public domain is not recognized (see
+`vena-image/README.md` and the license text in each header);
+`vena-image/vendor/vena_image.c` is Vena's own MIT shim. The
 Vena logo in `assets/` may be used to refer to the project; please do
 not use it to imply endorsement of forks or products.
 

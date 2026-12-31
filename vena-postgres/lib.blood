@@ -1023,11 +1023,19 @@ pub fn count(mut conn: Conn, table: str) -> u64 needs { std.os.Libc, std.sys.Net
 // first validates the connection (ensure_healthy: ping, reconnect if
 // dead), a read whose connection died mid-request is retried once on
 // the fresh connection, and op "ping" reports health + reconnects.
-priv fn execute_op(mut conn: Conn, op: str, table: str, id: i64, fields: Vec<(str, vena.DbValue)>, column: str, value: vena.DbValue) -> vena.DbReply needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls } {
+priv fn execute_op(mut conn: Conn, op: str, table: str, id: i64, fields: Vec<(str, vena.DbValue)>, column: str, value: vena.DbValue, columns: Vec<str>, json_columns: Vec<vena.JsonColumn>) -> vena.DbReply needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls } {
     match op {
         "insert" => vena.DbReply { id: insert(mut conn, table, fields), rows: [], ok: true, count: 0 },
         "find" => vena.DbReply { id, rows: match find(mut conn, table, id) { .Some(row) => [row], .None => [] }, ok: true, count: 0 },
         "all" => vena.DbReply { id: 0, rows: all(mut conn, table), ok: true, count: 0 },
+        "select" => vena.DbReply { id: 0, rows: query(mut conn, vena.select_sql(table, columns), []).rows, ok: true, count: 0 },
+        // Postgres rows arrive materialized already; render from them
+        // (vena-sqlite renders while stepping instead).
+        "list_json" => vena.DbReply { id: 0, rows: [], ok: true, count: 0, json: vena.rows_to_json(query(mut conn, vena.select_json_sql(table, json_columns), []).rows, json_columns) },
+        "insert_row" => {
+            let new_id: i64 = insert(mut conn, table, fields)
+            vena.DbReply { id: new_id, rows: match find(mut conn, table, new_id) { .Some(row) => [row], .None => [] }, ok: true, count: 0 }
+        },
         "where" => vena.DbReply { id: 0, rows: where_eq(mut conn, table, column, value), ok: true, count: 0 },
         "update" => vena.DbReply { id, rows: [], ok: update(mut conn, table, id, fields), count: 0 },
         "delete" => vena.DbReply { id, rows: [], ok: delete(mut conn, table, id), count: 0 },
@@ -1043,16 +1051,16 @@ pub fn run_actor(requests: std.sync.Channel<vena.DbRequest>, move conn: Conn) ne
         match move received {
             .None => running = false,
             .Some(request) => {
-                let vena.DbRequest { op, table, id, fields, column, value, reply } = move request
+                let vena.DbRequest { op, table, id, fields, column, value, columns, json_columns, reply } = move request
                 let healthy: bool = ensure_healthy(mut conn)
                 let reply_value: vena.DbReply = if op == "ping" {
                     vena.DbReply { id: 0, rows: [], ok: healthy, count: conn.reconnects }
                 } else if !healthy {
                     vena.DbReply { id: 0, rows: [], ok: false, count: 0 }
                 } else {
-                    let first: vena.DbReply = execute_op(mut conn, op, table, id, fields, column, value)
+                    let first: vena.DbReply = execute_op(mut conn, op, table, id, fields, column, value, columns, json_columns)
                     if conn.dead && reconnect(mut conn) && is_read_op(op) {
-                        execute_op(mut conn, op, table, id, fields, column, value)
+                        execute_op(mut conn, op, table, id, fields, column, value, columns, json_columns)
                     } else {
                         first
                     }
@@ -1065,30 +1073,22 @@ pub fn run_actor(requests: std.sync.Channel<vena.DbRequest>, move conn: Conn) ne
     close(move conn)
 }
 
-// ---- connection pool: one writer + N readers, routed by op ----
+// ---- connection pool: one writer + N readers, no router ----
 //
-// run_pool opens readers+1 connections (each may be TLS), forks one
-// actor per connection, and routes: read ops (find/all/where/count)
-// round-robin across readers, writes serialize on the writer.
-// Handlers keep the same DbRequest channel; each actor validates
-// its connection per request and reconnects a dead one (see
-// ensure_healthy). Returns false if any
-// connection fails to open (already-opened ones are closed).
-// readers=0 degrades to a single writer actor. Needs std.tasks.Tasks
-// (PoolTasks at the root) plus everything connect needs.
+// run_pool opens readers+1 connections (each may be TLS) and forks
+// one actor per connection. Handlers send read ops straight to the
+// readers' shared channel (app.with_db_readers; every reader actor
+// receives from the one MPMC channel) and writes to the writer's
+// (app.with_db_actor) — vena.is_read_op decides in Context.db_call.
+// Each actor validates its connection per request and reconnects a
+// dead one (see ensure_healthy). Returns false if any connection
+// fails to open (already-opened ones are closed). readers=0 still
+// opens one read connection, so reads never share the writer.
+// Needs std.tasks.Tasks (PoolTasks at the root) plus everything
+// connect needs.
 
 pub fn is_read_op(op: str) -> bool {
-    op == "find" || op == "all" || op == "where" || op == "count"
-}
-
-priv fn forward(sink: std.sync.Sink<vena.DbRequest>, move request: vena.DbRequest) {
-    let shared = std.sync.Sink.share(sink)
-    match shared.send(move request) {
-        .Ok(_) => (),
-        .Err(.Full { item }) => reject(move item),
-        .Err(.Closed { item }) => reject(move item),
-    }
-    std.sync.Sink.release(move shared)
+    vena.is_read_op(op)
 }
 
 priv fn reject(move request: vena.DbRequest) {
@@ -1097,10 +1097,11 @@ priv fn reject(move request: vena.DbRequest) {
     std.sync.Sink.release(move reply)
 }
 
-pub fn run_pool(requests: std.sync.Channel<vena.DbRequest>, config: Config, readers: u64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+pub fn run_pool(reads: std.sync.Channel<vena.DbRequest>, writes: std.sync.Channel<vena.DbRequest>, config: Config, readers: u64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    let reader_count: u64 = if readers == 0 { 1 } else { readers }
     let conns: Vec<Conn> = []
     let i: u64 = 0
-    while i <= readers {
+    while i <= reader_count {
         match connect(config) {
             .Some(conn) => conns.push(move conn),
             .None => {
@@ -1112,18 +1113,7 @@ pub fn run_pool(requests: std.sync.Channel<vena.DbRequest>, config: Config, read
         }
         i += 1
     }
-    let writer_channel = std.sync.Channel.new<vena.DbRequest>(128)
-    let writer_sink = writer_channel.sink()
-    let reader_sinks: Vec<std.sync.Sink<vena.DbRequest>> = []
-    let reader_channels: Vec<std.sync.Channel<vena.DbRequest>> = []
     let handoffs: Vec<std.sync.Channel<Conn>> = []
-    let setup: u64 = 0
-    while setup < readers {
-        let reader_channel = std.sync.Channel.new<vena.DbRequest>(128)
-        reader_sinks.push(reader_channel.sink())
-        reader_channels.push(move reader_channel)
-        setup += 1
-    }
     for conn in move conns {
         let handoff = std.sync.Channel.new<Conn>(1)
         match handoff.send(move conn) {
@@ -1134,55 +1124,33 @@ pub fn run_pool(requests: std.sync.Channel<vena.DbRequest>, config: Config, read
         handoffs.push(move handoff)
     }
     scope {
-        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
         tasks.push(fork {
             let received: Option<Conn> = try { .Some(handoffs[0].recv()?) } catch { _ => .None }
             match move received {
-                .Some(conn) => run_actor(writer_channel, move conn),
+                .Some(conn) => run_actor(writes, move conn),
                 .None => (),
             }
+            true
         })
         let i: u64 = 0
-        while i < readers {
+        while i < reader_count {
             tasks.push(fork {
                 let received: Option<Conn> = try { .Some(handoffs[i + 1].recv()?) } catch { _ => .None }
                 match move received {
-                    .Some(conn) => run_actor(reader_channels[i], move conn),
+                    .Some(conn) => run_actor(reads, move conn),
                     .None => (),
                 }
+                true
             })
             i += 1
         }
-        let next_reader: u64 = 0
-        let running: bool = true
-        while running {
-            let received: Option<vena.DbRequest> = try { .Some(requests.recv()?) } catch { _ => .None }
-            match move received {
-                .None => running = false,
-                .Some(request) => {
-                    if is_read_op(request.op) && !reader_sinks.is_empty() {
-                        let sink = reader_sinks[next_reader % reader_sinks.len()]
-                        next_reader += 1
-                        forward(sink, move request)
-                    } else {
-                        forward(writer_sink, move request)
-                    }
-                }
-            }
-        }
-        // Releasing every sink closes the actor channels once drained.
-        std.sync.Sink.release(move writer_sink)
-        for sink in move reader_sinks {
-            std.sync.Sink.release(move sink)
-        }
         for task in move tasks {
-            task.join_ok()
+            let _ = task.join_ok()
         }
     }
-    std.sync.Channel.close_drain(move writer_channel, { move request => reject(move request) })
-    for channel in move reader_channels {
-        std.sync.Channel.close_drain(move channel, { move request => reject(move request) })
-    }
+    // reads/writes belong to the caller, which close_drains them
+    // after joining the pool.
     for handoff in move handoffs {
         std.sync.Channel.close_drain(move handoff, { move conn => close(move conn) })
     }

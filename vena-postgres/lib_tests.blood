@@ -125,10 +125,10 @@ test "ipv6 literal bracket zone and aaaa resolution" {
     }
 }
 
-priv fn pg_pool_call(sink: std.sync.Sink<vena.DbRequest>, op: str, id: i64, fields: Vec<(str, vena.DbValue)>) -> vena.DbReply {
+priv fn pg_pool_call(read_sink: std.sync.Sink<vena.DbRequest>, write_sink: std.sync.Sink<vena.DbRequest>, op: str, id: i64, fields: Vec<(str, vena.DbValue)>) -> vena.DbReply {
     let reply_channel = std.sync.Channel.new<vena.DbReply>(1)
     let request = vena.DbRequest { op: op.clone(), table: "notes", id, fields: fields.clone(), column: "", value: .Null, reply: reply_channel.sink() }
-    let shared = std.sync.Sink.share(sink)
+    let shared = if is_read_op(op) { std.sync.Sink.share(read_sink) } else { std.sync.Sink.share(write_sink) }
     match shared.send(move request) {
         .Ok(_) => (),
         .Err(.Full { item }) => reject(move item),
@@ -205,12 +205,12 @@ priv fn pg_live_scenario(config: Config) -> bool needs { std.os.Libc, std.sys.Ne
                 .None => (),
             }
         }
-        assert pg_pool_call(sink, "count", 0, []).count == 1
+        assert pg_pool_call(sink, sink, "count", 0, []).count == 1
         assert pg_terminate(config.clone(), actor_pid)
-        let found = pg_pool_call(sink, "find", 1, [])
+        let found = pg_pool_call(sink, sink, "find", 1, [])
         assert found.rows.len() == 1
         assert found.rows[0].text("title") == "survivor"
-        let pong = pg_pool_call(sink, "ping", 0, [])
+        let pong = pg_pool_call(sink, sink, "ping", 0, [])
         assert pong.ok && pong.count >= 1
         std.sync.Sink.release(move sink)
         std.sync.Channel.close(requests)
@@ -219,20 +219,25 @@ priv fn pg_live_scenario(config: Config) -> bool needs { std.os.Libc, std.sys.Ne
     std.sync.Channel.close_drain(move requests, { move request => reject(move request) })
     std.sync.Channel.close_drain(move handoff, { move leftover => close(move leftover) })
     // Full reader pool over the same host.
-    let pool_requests = std.sync.Channel.new<vena.DbRequest>(128)
-    let pool_sink = pool_requests.sink()
+    let pool_reads = std.sync.Channel.new<vena.DbRequest>(128)
+    let pool_writes = std.sync.Channel.new<vena.DbRequest>(128)
+    let pool_read_sink = pool_reads.sink()
+    let pool_write_sink = pool_writes.sink()
     scope {
-        let pool = fork { run_pool(pool_requests, config, 2) }
-        assert pg_pool_call(pool_sink, "ping", 0, []).ok
-        assert pg_pool_call(pool_sink, "insert", 0, [("title", .Text("pooled")), ("done", .Bool(true))]).id == 2
-        assert pg_pool_call(pool_sink, "count", 0, []).count == 2
-        let found = pg_pool_call(pool_sink, "find", 2, [])
+        let pool = fork { run_pool(pool_reads, pool_writes, config, 2) }
+        assert pg_pool_call(pool_read_sink, pool_write_sink, "ping", 0, []).ok
+        assert pg_pool_call(pool_read_sink, pool_write_sink, "insert", 0, [("title", .Text("pooled")), ("done", .Bool(true))]).id == 2
+        assert pg_pool_call(pool_read_sink, pool_write_sink, "count", 0, []).count == 2
+        let found = pg_pool_call(pool_read_sink, pool_write_sink, "find", 2, [])
         assert found.rows.len() == 1 && found.rows[0].text("title") == "pooled"
-        std.sync.Sink.release(move pool_sink)
-        std.sync.Channel.close(pool_requests)
+        std.sync.Sink.release(move pool_read_sink)
+        std.sync.Sink.release(move pool_write_sink)
+        std.sync.Channel.close(pool_reads)
+        std.sync.Channel.close(pool_writes)
         assert pool.join_ok()
     }
-    std.sync.Channel.close_drain(move pool_requests, { move request => reject(move request) })
+    std.sync.Channel.close_drain(move pool_reads, { move request => reject(move request) })
+    std.sync.Channel.close_drain(move pool_writes, { move request => reject(move request) })
     true
 }
 

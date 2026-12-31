@@ -2,6 +2,9 @@ namespace vena
 
 // Auth & sessions, Laravel/Django style: server-side session store
 // shared across workers, cookie helpers, argon2id password hashing.
+// Session tokens are 32 bytes from the OS CSPRNG (std.sys.Random),
+// hex-encoded; they are never derived from the user id, a counter, or
+// a caller-supplied secret, so knowing any of those mints nothing.
 // Note: Blood's crypto is pre-alpha and unaudited upstream; treat
 // password storage as experimental until that changes.
 
@@ -15,56 +18,146 @@ pub struct Session {
 
 pub struct SessionStore {
     sessions: Map<str, Session>,
+    // Retained for struct compatibility; tokens no longer use it.
     counter: u64 = 0,
     // Default session lifetime in seconds; 0 = never expires.
     ttl: u64 = 0,
+    // Pre-minted CSPRNG tokens. Stored handler fns cannot carry the
+    // Random service, so tokens are minted where the service is
+    // available (store open, App.handle refill, sessions_refill)
+    // and handlers pop one from here. Empty pool = fail closed.
+    pool: Vec<str> = [],
 }
 
-pub fn sessions_open() -> std.sync.Shared<std.sync.Mutex<SessionStore>> {
-    sessions_open_with_ttl(0)
+// Fresh session token: 32 CSPRNG bytes, hex (64 chars). "" when the
+// OS random source fails or returns short — callers must fail
+// closed and create no session.
+pub fn new_session_token() -> str needs { std.sys.Random } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => [] }
+    if bytes.len() != 32 { return "" }
+    std.enc.hex_str(bytes)
 }
 
-pub fn sessions_open_with_ttl(ttl: u64) -> std.sync.Shared<std.sync.Mutex<SessionStore>> {
-    std.sync.Shared.new_mutex(SessionStore { sessions: Map.new<str, Session>(), counter: 0, ttl })
+priv fn mint_pool(count: u64) -> Vec<str> needs { std.sys.Random } {
+    // One CSPRNG draw for the whole pool, sliced into 32-byte
+    // tokens: minting is on the cold-start path (sessions_open /
+    // security_open), and 32 separate Random.bytes calls pay 32
+    // syscalls for the same entropy. Short/failed draw = empty
+    // pool, fail closed as before.
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(count * 32)? } catch { _ => [] }
+    if bytes.len() != count * 32 { return [] }
+    let pool: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        pool.push(std.enc.hex_str(bytes[i * 32..i * 32 + 32].clone()))
+        i += 1
+    }
+    pool
 }
 
+// Default store: sessions expire after 7 days (when the caller
+// supplies a clock; see session_create_at). Use
+// sessions_open_with_ttl(0) only for an explicit never-expires store.
+pub fn sessions_open() -> std.sync.Shared<std.sync.Mutex<SessionStore>> needs { std.sys.Random } {
+    sessions_open_with_ttl(604800)
+}
+
+pub fn sessions_open_with_ttl(ttl: u64) -> std.sync.Shared<std.sync.Mutex<SessionStore>> needs { std.sys.Random } {
+    std.sync.Shared.new_mutex(SessionStore { sessions: Map.new<str, Session>(), counter: 0, ttl, pool: mint_pool(32) })
+}
+
+// Top the token pool back up when it runs low. Server adapters call
+// App.refill_token_pools before dispatch; direct session_create
+// callers outside a request should call this when session_create
+// returns "".
+pub fn sessions_refill(store: std.sync.Shared<std.sync.Mutex<SessionStore>>) needs { std.sys.Random } {
+    let have: u64 = std.sync.Shared.with_mutex(store, { mut s => s.pool.len() })
+    if have >= 16 { return }
+    let fresh: Vec<str> = mint_pool(64 - have)
+    if fresh.is_empty() { return }
+    std.sync.Shared.with_mutex(store, { mut s =>
+        for token in fresh {
+            s.pool.push(token.clone())
+        }
+    })
+}
+
+// Adapter hook: refill the app's session-token and pre-session
+// CSRF seed pools (no-op for stores that are not wired). Call
+// before dispatching a request so handlers can pop pre-minted
+// CSPRNG tokens via ctx.create_session / ctx.csrf_token.
+pub fn App.refill_token_pools(app: App) needs { std.sys.Random } {
+    match app.sessions {
+        .Some(store) => sessions_refill(store),
+        .None => (),
+    }
+    match app.security {
+        .Some(store) => security_refill(store),
+        .None => (),
+    }
+}
+
+pub fn sessions_pool_len(store: std.sync.Shared<std.sync.Mutex<SessionStore>>) -> u64 {
+    std.sync.Shared.with_mutex(store, { mut s => s.pool.len() })
+}
+
+// Pop one pre-minted token; "" when the pool is empty.
+priv fn pool_pop(store: std.sync.Shared<std.sync.Mutex<SessionStore>>) -> str {
+    std.sync.Shared.with_mutex(store, { mut s =>
+        try { s.pool.pop()? } catch { _ => "" }
+    })
+}
+
+// The secret parameter is retained for call-site compatibility and
+// is not used: token entropy comes only from the CSPRNG pool.
 pub fn session_create(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, user_id: i64, secret: str) -> str {
+    let _ = secret
     session_create_at(store, user_id, secret, 0)
 }
 
 // now = unix seconds (Context.now / vena.unix_now()). Expiry is
 // now + store ttl when both are set; now == 0 keeps the legacy
-// never-expires behaviour for callers without a clock.
+// never-expires behaviour for callers without a clock. Returns ""
+// (and stores nothing) when the CSPRNG token pool is empty.
 pub fn session_create_at(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, user_id: i64, secret: str, now: u64) -> str {
-    std.sync.Shared.with_mutex(store, { mut s =>
-        s.counter += 1
-        let material: str = "${secret}:${user_id}:${s.counter}"
-        let digest = std.hash.blake3(std.bytes.of_str(material))
-        let token: str = std.enc.hex_str(digest)
-        let expires_at: u64 = if now > 0 && s.ttl > 0 { now + s.ttl } else { 0 }
-        s.sessions.insert(token.clone(), Session { user_id, data: [], created_at: now, expires_at })
-        token
-    })
+    let _ = secret
+    let attempt: u64 = 0
+    while attempt < 4 {
+        let token: str = pool_pop(store)
+        if token.is_empty() { return "" }
+        let inserted: bool = std.sync.Shared.with_mutex(store, { mut s =>
+            if s.sessions.contains(token) {
+                false
+            } else {
+                let expires_at: u64 = if now > 0 && s.ttl > 0 { now + s.ttl } else { 0 }
+                s.sessions.insert(token.clone(), Session { user_id, data: [], created_at: now, expires_at })
+                true
+            }
+        })
+        if inserted { return token }
+        attempt += 1
+    }
+    ""
 }
 
 // Rotate on login / privilege change (session-fixation defence): the
-// old token dies, a fresh one carries the same user + data, and the
-// CSRF token derived from it changes too. .None if the old token is
-// unknown or already expired.
+// old token dies, a fresh CSPRNG token carries the same user + data,
+// and the CSRF token derived from it changes too. .None if the old
+// token is unknown/expired or the token pool is empty (the old
+// session then stays untouched rather than issuing a weak token).
 pub fn session_rotate(store: std.sync.Shared<std.sync.Mutex<SessionStore>>, old_token: str, secret: str, now: u64) -> Option<str> {
+    let _ = secret
+    let token: str = pool_pop(store)
+    if token.is_empty() || token == old_token { return .None }
     std.sync.Shared.with_mutex(store, { mut s =>
         let result: Option<str> = .None
         let existing = s.sessions.lookup(old_token)
         if existing is .Some(session) {
-            s.sessions.remove(old_token)
-            if session.expires_at == 0 || now == 0 || now < session.expires_at {
-                s.counter += 1
-                let material: str = "${secret}:${session.user_id}:${s.counter}"
-                let digest = std.hash.blake3(std.bytes.of_str(material))
-                let token: str = std.enc.hex_str(digest)
+            if (session.expires_at == 0 || now == 0 || now < session.expires_at) && !s.sessions.contains(token) {
+                s.sessions.remove(old_token)
                 let expires_at: u64 = if now > 0 && s.ttl > 0 { now + s.ttl } else { session.expires_at }
                 s.sessions.insert(token.clone(), Session { user_id: session.user_id, data: session.data.clone(), created_at: session.created_at, expires_at })
-                result = .Some(token)
+                result = .Some(token.clone())
             }
         }
         result
@@ -170,8 +263,48 @@ pub fn Context.rotate_session(c: Context, secret: str) -> str {
     }
 }
 
+// Cookie name must be an HTTP token; value is stripped of the
+// characters that could break out of the cookie pair or the header
+// line (";", ",", controls, space, quote, backslash). An invalid
+// name drops the cookie instead of emitting a malformed header.
+pub fn cookie_name_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        let alnum: bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let punct: bool = b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+        if !alnum && !punct { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn cookie_value_clean(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b > 32 && b != 127 && b != 34 && b != 44 && b != 59 && b != 92 {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+// Secure by default: the cookie only travels over HTTPS (browsers
+// also accept Secure on http://localhost). For plain-HTTP
+// development on a non-localhost host, opt out explicitly with
+// with_cookie_insecure — never by silent omission.
 pub fn Response.with_cookie(move r: Response, name: str, value: str, max_age: u64) -> Response {
-    r.with_header("set-cookie", "${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${max_age}")
+    if !cookie_name_ok(name) { return move r }
+    r.with_header("set-cookie", "${name}=${cookie_value_clean(value)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${max_age}")
+}
+
+pub fn Response.with_cookie_insecure(move r: Response, name: str, value: str, max_age: u64) -> Response {
+    if !cookie_name_ok(name) { return move r }
+    r.with_header("set-cookie", "${name}=${cookie_value_clean(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${max_age}")
 }
 
 pub fn Context.create_session(c: Context, user_id: i64, secret: str) -> str {

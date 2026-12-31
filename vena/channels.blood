@@ -87,6 +87,15 @@ priv fn presence_users(store: ChannelStore, topic: str) -> Vec<str> {
     users
 }
 
+priv fn has_subscriber(store: ChannelStore, topic: str) -> bool {
+    for sub in store.subs {
+        for joined in sub.topics {
+            if joined == topic { return true }
+        }
+    }
+    false
+}
+
 priv fn deliver(mut store: ChannelStore, topic: str, message: str) -> u64 {
     let delivered: u64 = 0
     let i: u64 = 0
@@ -218,6 +227,12 @@ pub fn channels_presence(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>
 // Publish to every subscriber of a topic. Returns how many inboxes got it.
 pub fn channels_publish(channels: std.sync.Shared<std.sync.Mutex<ChannelStore>>, topic: str, message: str) -> u64 {
     std.sync.Shared.with_mutex(channels, { mut store =>
+        // Fast path: nobody subscribed to this topic and no cluster
+        // peer to forward to — building the JSON envelope would be
+        // pure waste (the common case for fire-and-forget publishes).
+        if store.node_id.is_empty() && !has_subscriber(store, topic) {
+            return 0
+        }
         let delivered: u64 = deliver(mut store, topic, envelope("broadcast", topic, message))
         if !store.node_id.is_empty() {
             store.cluster_seq += 1

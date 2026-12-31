@@ -12,12 +12,20 @@ namespace vena_http
 
 pub struct ServeConfig {
     port: u16 = 3000,
-    // 0 = adaptive: two workers per CPU (clamped 4..32). Workers
-    // block on sockets and DB-actor replies, so the pool needs
-    // more concurrency slots than cores; past ~2x, extra workers
-    // mostly cost stacks and allocator arenas. Raise it explicitly
-    // for handlers that block on slow downstream calls.
+    // Worker ceiling. 0 = adaptive ceiling: two workers per CPU
+    // (clamped 4..32). Workers block on sockets and DB-actor
+    // replies, so the pool needs more concurrency slots than
+    // cores; past ~2x, extra workers mostly cost stacks and
+    // allocator arenas. Raise it explicitly for handlers that
+    // block on slow downstream calls.
     workers: u64 = 0,
+    // Workers spawned at boot; the pool then grows toward the
+    // `workers` ceiling as connections queue up (see
+    // worker_spawn_target), so cold start builds one App instead
+    // of `workers` Apps and an idle server holds one stack, not
+    // eight. 0 = start with 1. Set min_workers == workers to
+    // pre-spawn the whole pool (the old behaviour).
+    min_workers: u64 = 0,
     static_dir: str = "",
     static_prefix: str = "/public/",
     // One stderr line per request. Turn off under load: the write is
@@ -45,6 +53,101 @@ priv struct ConnState {
     fd: std.os.Fd,
     buffer: str,
     served: u64,
+    // A request is (probably) waiting on this connection: freshly
+    // accepted, or pipelined bytes already buffered. Idle
+    // keep-alive connections handed back after a poll timeout are
+    // not ready — they must not grow the worker pool.
+    ready: bool,
+}
+
+// Adaptive worker pool counters (owned by serve(), borrowed
+// by every worker). `spawned` counts live
+// workers;
+// `waiting` counts ready connections sitting in the queue. Both
+// are only maintained while spawned < max: once the pool is full
+// the accounting stops (one relaxed atomic load per queue hop is
+// the whole steady-state cost) and the stale `waiting` value is
+// never read again, because workers never retire.
+
+// (initial, ceiling) worker counts for a config. Pure: unit-tested.
+pub fn worker_plan(workers: u64, min_workers: u64, cpus: u64) -> (u64, u64) {
+    let ceiling: u64 = if workers == 0 {
+        let doubled: u64 = cpus * 2
+        if doubled < 4 { 4 } else if doubled > 32 { 32 } else { doubled }
+    } else {
+        workers
+    }
+    let initial: u64 = if min_workers == 0 {
+        1
+    } else if min_workers > ceiling {
+        ceiling
+    } else {
+        min_workers
+    }
+    (initial, ceiling)
+}
+
+// How many workers should exist given `waiting` ready connections
+// queued behind `spawned` workers. Grows by half the backlog (at
+// least one) per claim: repeated claims while the backlog persists
+// ramp 1 -> 2 -> 4 -> 8 within a burst of accepts, while a brief
+// queue blip spawns one worker, not the whole ceiling. Pure.
+pub fn worker_spawn_target(spawned: u64, waiting: u64, ceiling: u64) -> u64 {
+    if waiting == 0 || spawned >= ceiling { return spawned }
+    let half: u64 = waiting / 2
+    let add: u64 = if half == 0 { 1 } else { half }
+    if spawned + add > ceiling { ceiling } else { spawned + add }
+}
+
+priv fn pool_load(counter: std.sync.Atomic<u64>) -> u64 {
+    counter.load(std.sync.Ordering.Relaxed)
+}
+
+// Ready connections with no worker free to take them. `idle`
+// counts workers not handling a connection — including ones
+// still building their App — so the first connection of a cold
+// start (one waiting, the boot worker idle) is not a backlog and
+// does not spawn a second worker to build a second App in
+// contention with the first response. Pure: unit-tested.
+pub fn pool_backlog(waiting: u64, idle: u64) -> u64 {
+    if waiting > idle { waiting - idle } else { 0 }
+}
+
+// A ready connection entered the queue. Counted before the send,
+// so a worker can never take (and uncount) it first.
+priv fn pool_note_queued(spawned: std.sync.Atomic<u64>, waiting: std.sync.Atomic<u64>, max: u64, ready: bool) {
+    if ready && pool_load(spawned) < max {
+        let _ = waiting.fetch_add(1, std.sync.Ordering.Relaxed)
+    }
+}
+
+// A ready connection left the queue (taken by a worker, refused,
+// or closed). Skipped once the pool is full, mirroring
+// pool_note_queued; the counter is unread from then on.
+priv fn pool_note_taken(spawned: std.sync.Atomic<u64>, waiting: std.sync.Atomic<u64>, max: u64, ready: bool) {
+    if ready && pool_load(spawned) < max {
+        let _ = waiting.fetch_sub(1, std.sync.Ordering.Relaxed)
+    }
+}
+
+// Claim new worker slots against the current backlog. Returns how
+// many workers the caller must fork; the CAS makes concurrent
+// claims (acceptor + workers) spawn each slot exactly once.
+priv fn pool_claim(spawned: std.sync.Atomic<u64>, waiting_counter: std.sync.Atomic<u64>, idle_counter: std.sync.Atomic<u64>, max: u64) -> u64 {
+    // Steady state (pool full) costs this one relaxed load.
+    let current: u64 = pool_load(spawned)
+    if current >= max { return 0 }
+    let waiting: u64 = pool_backlog(pool_load(waiting_counter), pool_load(idle_counter))
+    if waiting == 0 { return 0 }
+    let claiming: bool = true
+    while claiming {
+        let target: u64 = worker_spawn_target(current, waiting, max)
+        if target <= current { return 0 }
+        let result = spawned.compare_exchange(current, target, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
+        if result.1 { return target - current }
+        current = result.0
+    }
+    0
 }
 
 pub fn parse_method(text: str) -> Option<vena.Method> {
@@ -149,6 +252,20 @@ priv fn next_line(text: str, end: u64, limit: u64) -> u64 {
     i
 }
 
+// Request-smuggling defences (RFC 9112 framing): exactly one
+// Content-Length with a plain decimal value at or under the cap, no
+// Transfer-Encoding at all (chunked request bodies are refused, not
+// reinterpreted as the next pipelined request), no obs-fold, no
+// space before the header colon, token-only header names, no
+// control bytes in values, no bare CR/LF, one Host, and a strict
+// "METHOD SP target SP HTTP/1.0|1.1" request line. Anything else is
+// a bad request: parse/split return .None and the server answers
+// 400 and closes instead of guessing where the body ends.
+priv const MAX_REQUEST_BODY: u64 = 1048576
+priv const MAX_REQUEST_HEADERS: u64 = 100
+
+// Saturating decimal parse: stops at MAX_REQUEST_BODY + 1 so a huge
+// Content-Length can never wrap around to a small body.
 priv fn parse_u64_range(text: str, start: u64, end: u64) -> u64 {
     let value: u64 = 0
     let i: u64 = start
@@ -156,32 +273,16 @@ priv fn parse_u64_range(text: str, start: u64, end: u64) -> u64 {
         let b: u8 = text.byte(i)
         if b < 48 || b > 57 { return value }
         value = value * 10 + (b - 48).to_u64()
+        if value > MAX_REQUEST_BODY { return MAX_REQUEST_BODY + 1 }
         i += 1
     }
     value
 }
 
-pub fn content_length(head: str) -> u64 {
-    content_length_range(head, head.len())
-}
-
-priv fn content_length_range(raw: str, head_len: u64) -> u64 {
-    // Header lines only: skip the request line.
-    let pos: u64 = next_line(raw, line_end(raw, 0, head_len), head_len)
-    while pos < head_len {
-        let end: u64 = line_end(raw, pos, head_len)
-        let colon: u64 = pos
-        while colon < end && raw.byte(colon) != 58 { colon += 1 }
-        if colon < end {
-            let name = trim_range(raw, pos, colon)
-            if range_eq_ignore_case(raw, name.0, name.1, "content-length") {
-                let value = trim_range(raw, colon + 1, end)
-                return parse_u64_range(raw, value.0, value.1)
-            }
-        }
-        pos = next_line(raw, end, head_len)
-    }
-    0
+priv fn token_byte(b: u8) -> bool {
+    let alnum: bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    let punct: bool = b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+    alnum || punct
 }
 
 priv fn range_eq(text: str, start: u64, end: u64, exact: str) -> bool {
@@ -206,35 +307,128 @@ priv fn method_from_range(raw: str, start: u64, end: u64) -> Option<vena.Method>
     .None
 }
 
+// Validate the head in raw[0..head_len]; returns (valid, body_len).
+priv fn head_framing(raw: str, head_len: u64) -> (bool, u64) {
+    // No bare CR or LF anywhere in the head.
+    let i: u64 = 0
+    while i < head_len {
+        let b: u8 = raw.byte(i)
+        if b == 13 && (i + 1 >= head_len || raw.byte(i + 1) != 10) { return (false, 0) }
+        if b == 10 && (i == 0 || raw.byte(i - 1) != 13) { return (false, 0) }
+        if b == 0 { return (false, 0) }
+        i += 1
+    }
+    // Request line: METHOD SP target SP HTTP/1.0|HTTP/1.1, exactly.
+    let first_end: u64 = line_end(raw, 0, head_len)
+    let sp1: u64 = 0
+    while sp1 < first_end && raw.byte(sp1) != 32 { sp1 += 1 }
+    if sp1 == 0 || sp1 >= first_end { return (false, 0) }
+    if method_from_range(raw, 0, sp1) is .None { return (false, 0) }
+    let target_start: u64 = sp1 + 1
+    let sp2: u64 = target_start
+    while sp2 < first_end && raw.byte(sp2) != 32 { sp2 += 1 }
+    if sp2 == target_start || sp2 >= first_end { return (false, 0) }
+    let t: u64 = target_start
+    while t < sp2 {
+        let b: u8 = raw.byte(t)
+        if b <= 32 || b == 127 { return (false, 0) }
+        t += 1
+    }
+    if !range_eq(raw, sp2 + 1, first_end, "HTTP/1.1") && !range_eq(raw, sp2 + 1, first_end, "HTTP/1.0") {
+        return (false, 0)
+    }
+    // Header lines.
+    let need: u64 = 0
+    let seen_cl: bool = false
+    let seen_host: bool = false
+    let headers: u64 = 0
+    let pos: u64 = next_line(raw, first_end, head_len)
+    while pos < head_len {
+        let end: u64 = line_end(raw, pos, head_len)
+        if end == pos { return (false, 0) }
+        // Obs-fold (line starting with SP/HTAB) is refused.
+        if raw.byte(pos) == 32 || raw.byte(pos) == 9 { return (false, 0) }
+        headers += 1
+        if headers > MAX_REQUEST_HEADERS { return (false, 0) }
+        let colon: u64 = pos
+        while colon < end && raw.byte(colon) != 58 { colon += 1 }
+        if colon == pos || colon >= end { return (false, 0) }
+        let n: u64 = pos
+        while n < colon {
+            if !token_byte(raw.byte(n)) { return (false, 0) }
+            n += 1
+        }
+        let value = trim_range(raw, colon + 1, end)
+        let v: u64 = value.0
+        while v < value.1 {
+            let b: u8 = raw.byte(v)
+            if (b < 32 && b != 9) || b == 127 { return (false, 0) }
+            v += 1
+        }
+        if range_eq_ignore_case(raw, pos, colon, "transfer-encoding") {
+            return (false, 0)
+        }
+        if range_eq_ignore_case(raw, pos, colon, "host") {
+            if seen_host { return (false, 0) }
+            seen_host = true
+        }
+        if range_eq_ignore_case(raw, pos, colon, "content-length") {
+            if seen_cl { return (false, 0) }
+            seen_cl = true
+            if value.0 >= value.1 { return (false, 0) }
+            let d: u64 = value.0
+            while d < value.1 {
+                let b: u8 = raw.byte(d)
+                if b < 48 || b > 57 { return (false, 0) }
+                d += 1
+            }
+            need = parse_u64_range(raw, value.0, value.1)
+            if need > MAX_REQUEST_BODY { return (false, 0) }
+        }
+        pos = next_line(raw, end, head_len)
+    }
+    (true, need)
+}
+
+// Content-Length of a valid head; 0 when absent or the head is
+// invalid (use parse_request/split_request to tell the difference).
+pub fn content_length(head: str) -> u64 {
+    let framing = head_framing(head, head.len())
+    if framing.0 { framing.1 } else { 0 }
+}
+
 pub fn parse_request(raw: str) -> Option<vena.Request> {
     let at = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    let framing = head_framing(raw, at)
+    if !framing.0 { return .None }
+    // The body must be exactly Content-Length bytes: shorter is
+    // truncated, longer is a pipelined request parse_request does
+    // not split (use split_request for keep-alive buffers).
+    if raw.len() - (at + 4) != framing.1 { return .None }
     parse_head(raw, at, raw[at + 4..raw.len()].clone())
 }
 
 // Parse the head in raw[0..head_len]; `body` is already owned.
+// Callers validate framing first (parse_request/split_request).
 priv fn parse_head(raw: str, head_len: u64, body: str) -> Option<vena.Request> {
+    let framing = head_framing(raw, head_len)
+    if !framing.0 { return .None }
     let first_end: u64 = line_end(raw, 0, head_len)
     let sp1: u64 = 0
     while sp1 < first_end && raw.byte(sp1) != 32 { sp1 += 1 }
-    if sp1 >= first_end { return .None }
     let method = method_from_range(raw, 0, sp1) ?? return .None
     let target_start: u64 = sp1 + 1
     let sp2: u64 = target_start
     while sp2 < first_end && raw.byte(sp2) != 32 { sp2 += 1 }
     let req = vena.Request.new(method, raw[target_start..sp2].clone())
-    if sp2 + 6 < first_end && range_eq_ignore_case(raw, sp2 + 1, sp2 + 6, "http/") {
-        req.http_version = raw[sp2 + 6..first_end].clone()
-    }
+    req.http_version = raw[sp2 + 6..first_end].clone()
     let pos: u64 = next_line(raw, first_end, head_len)
     while pos < head_len {
         let end: u64 = line_end(raw, pos, head_len)
         let colon: u64 = pos
         while colon < end && raw.byte(colon) != 58 { colon += 1 }
-        if colon < end {
-            let name = trim_range(raw, pos, colon)
-            let value = trim_range(raw, colon + 1, end)
-            req.headers.push((raw[name.0..name.1].clone(), raw[value.0..value.1].clone()))
-        }
+        let value = trim_range(raw, colon + 1, end)
+        req.headers.push((raw[pos..colon].clone(), raw[value.0..value.1].clone()))
         pos = next_line(raw, end, head_len)
     }
     req.body = body.clone()
@@ -242,15 +436,25 @@ priv fn parse_head(raw: str, head_len: u64, body: str) -> Option<vena.Request> {
 }
 
 // Extract one complete request from a keep-alive buffer, returning the
-// leftover bytes (pipelining) alongside it.
+// leftover bytes (pipelining) alongside it. .None means either more
+// bytes are needed or the head is invalid; head_is_bad tells apart.
 pub fn split_request(raw: str) -> Option<(vena.Request, str)> {
     let at = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
-    let need: u64 = content_length_range(raw, at)
+    let framing = head_framing(raw, at)
+    if !framing.0 { return .None }
+    let need: u64 = framing.1
     if raw.len() < at + 4 + need { return .None }
     let body: str = raw[at + 4..at + 4 + need].clone()
     let rest: str = raw[at + 4 + need..raw.len()].clone()
     let req = parse_head(raw, at, body) ?? return .None
     .Some((req, rest))
+}
+
+// True when the buffer holds a complete head that framing rejects:
+// the server answers 400 and closes rather than waiting for more.
+pub fn head_is_bad(raw: str) -> bool {
+    let at = try { raw.find("\r\n\r\n")? } catch { _ => return false }
+    !head_framing(raw, at).0
 }
 
 pub fn wants_close(req: vena.Request) -> bool {
@@ -268,6 +472,45 @@ pub fn render_head(resp: vena.Response, keep_alive: bool) -> str {
     render_head_bytes(resp, keep_alive).to_str() ?? ""
 }
 
+// Response-splitting defence at the render layer (the last place
+// every header passes through, however the handler built it):
+// header names must be HTTP tokens or the header is dropped, and
+// values/content-type have CR, LF and other controls stripped, so
+// user input in e.g. a redirect Location can never inject a header
+// or a second response. Framing headers the adapter owns
+// (content-length, content-type, connection, transfer-encoding)
+// are never taken from handler headers.
+priv fn render_header_name_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if !token_byte(name.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn render_header_value_clean(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < value.len() && (value.byte(i) == 32 || value.byte(i) == 9) { i += 1 }
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b == 9 || (b >= 32 && b != 127) {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn render_header_owned(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "content-length")
+        || std.text.eq_ignore_ascii_case(name, "content-type")
+        || std.text.eq_ignore_ascii_case(name, "connection")
+        || std.text.eq_ignore_ascii_case(name, "transfer-encoding")
+}
+
 // Head built in one Bytes buffer: no interpolation temporaries.
 priv fn render_head_bytes(resp: vena.Response, keep_alive: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(256 + resp.body_len())
@@ -275,15 +518,19 @@ priv fn render_head_bytes(resp: vena.Response, keep_alive: bool) -> std.bytes.By
     out.push_u64(resp.status.to_u64())
     out.push_str(" ")
     out.push_str(reason(resp.status))
+    let content_type: str = render_header_value_clean(resp.content_type)
     out.push_str("\r\ncontent-type: ")
-    out.push_str(resp.content_type)
+    out.push_str(if content_type.is_empty() { "application/octet-stream" } else { content_type })
     out.push_str("\r\ncontent-length: ")
     out.push_u64(resp.body_len())
     out.push_str("\r\n")
     for pair in resp.headers {
+        if !render_header_name_ok(pair.0) || render_header_owned(pair.0) {
+            continue
+        }
         out.push_str(pair.0)
         out.push_str(": ")
-        out.push_str(pair.1)
+        out.push_str(render_header_value_clean(pair.1))
         out.push_str("\r\n")
     }
     if keep_alive {
@@ -337,80 +584,226 @@ priv fn serve_static(config: ServeConfig, req: vena.Request) -> Option<vena.Resp
     .Some(resp.with_header("cache-control", "public, max-age=3600"))
 }
 
-pub fn serve(config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+pub fn serve(config: ServeConfig) needs { std.sys.Random, vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    serve_impl(config, gate, false)?
+}
+
+// serve() with a readiness gate: the listener binds and workers
+// build their Apps immediately, but nothing is accepted — and
+// therefore nothing, health checks included, is answered — until
+// `gate` is notified (std.sync.WaitFlag.notify_all). Early
+// connections wait in the listen backlog. This lets boot overlap
+// slow initialization (open/migrate/seed a database, warm a
+// cache) with HTTP setup, without ever reporting ready before
+// the app can actually serve every endpoint: the caller signals
+// only when initialization is done, and must signal even when
+// initialization fails, or the server waits at the gate forever.
+// The flag stays the caller's: close it after serve_gated
+// returns.
+pub fn serve_gated(config: ServeConfig, gate: std.sync.WaitFlag) needs { std.sys.Random, vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    serve_impl(config, gate, true)?
+}
+
+priv fn serve_impl(config: ServeConfig, gate: std.sync.WaitFlag, gated: bool) needs { std.sys.Random, vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let listener = std.os.tcp_listen(0, config.port, 128)?
     defer std.os.close_quiet(move listener)
-    let workers: u64 = if config.workers == 0 {
-        let cpus: u64 = std.os.cpu_count() * 2
-        if cpus < 4 { 4 } else if cpus > 32 { 32 } else { cpus }
-    } else {
-        config.workers
-    }
+    let plan = worker_plan(config.workers, config.min_workers, std.os.cpu_count())
+    let initial: u64 = plan.0
+    let ceiling: u64 = plan.1
     // Room for reconnect bursts: connections beyond the cap are
     // refused at accept time, so keep the cap well above workers.
-    let queue_cap: u64 = if workers * 64 < 256 { 256 } else { workers * 64 }
+    let queue_cap: u64 = if ceiling * 64 < 256 { 256 } else { ceiling * 64 }
     let queue = std.sync.Channel.new<ConnState>(queue_cap)
     defer std.sync.Channel.close_drain(move queue, { move state => close_state(move state) })
     let sse_cap: u64 = if config.sse_max_conns == 0 { 1024 } else { config.sse_max_conns }
     let sse_queue = std.sync.Channel.new<SseConn>(sse_cap)
     defer std.sync.Channel.close_drain(move sse_queue, { move conn => close_sse_conn(move conn) })
-    std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (${workers} workers)")
+    // Inline atomics: Shareable, borrowed across the scoped
+    // worker forks below and released when serve() returns.
+    let spawned = std.sync.Atomic.new(initial)
+    let waiting = std.sync.Atomic.new(0)
+    // Workers not handling a connection (boot workers count from
+    // the start, scaler forks count from the claim): see
+    // pool_backlog.
+    let idle = std.sync.Atomic.new(initial)
+    // Spawn requests (claimed worker counts) for the scaler task,
+    // which owns every adaptive fork. Workers and the acceptor
+    // only claim slots and post counts here: forking siblings
+    // inline in the worker loop does not lower (the fork capture
+    // moves the borrowed counters), and a single scaler also
+    // keeps spawn order deterministic. Unbounded so a claim can
+    // never be dropped for a full channel.
+    let spawn_req = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.close_drain(move spawn_req, { move _count => () })
+    let spawn_sink = spawn_req.sink()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        tasks.push(fork {
-            sse_loop(sse_queue, config.clone())
-        })
+        // Workers first: building the App is the long pole before
+        // the first response, so it starts before the SSE/scaler
+        // forks and the listening line, all of which then overlap
+        // it instead of delaying it. Spawn claims posted before
+        // the scaler runs simply wait in its unbounded channel.
+        // Nothing answers before a worker's App exists, and the
+        // listener backlog holds early connections meanwhile.
         let i: u64 = 0
-        while i < workers {
+        while i < initial {
             tasks.push(fork {
-                worker_loop(queue, sse_queue, config.clone())
+                worker_loop(queue, sse_queue, config.clone(), spawned, waiting, idle, ceiling, spawn_sink)
             })
             i += 1
         }
+        tasks.push(fork {
+            // Listening line from the SSE task: a stderr write on
+            // the acceptor's path to the gate/accept loop is cold
+            // start latency for a purely informational line.
+            if initial < ceiling {
+                std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (${initial}..${ceiling} workers, adaptive)")
+            } else {
+                std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (${ceiling} workers)")
+            }
+            sse_loop(sse_queue, config.clone())
+        })
+        // The scaler forks lazily on the first spawn claim (in
+        // the accept loop below): a server that never grows past
+        // its boot workers never pays for the thread. Claims a
+        // worker posts before then wait in the unbounded channel
+        // and are drained when the scaler starts.
+        // Readiness gate (serve_gated): workers are building
+        // their Apps and the backlog holds early connections,
+        // but nothing is accepted until initialization signals.
+        if gated {
+            while !gate.is_set() {
+                let _ = gate.wait_timeout(3600000000000)
+            }
+        }
+        let scaler_started: bool = false
         while true {
             let conn = try { std.os.accept(listener)? } catch { _ => continue }
-            enqueue_new(queue, move conn)
+            enqueue_new(queue, spawned, waiting, ceiling, move conn)
+            // A burst of new connections is the main ramp signal:
+            // claim slots right here, before the next accept, and
+            // let the scaler fork siblings in parallel with the
+            // burst instead of after it.
+            let claimed: u64 = pool_claim(spawned, waiting, idle, ceiling)
+            if claimed > 0 && !scaler_started {
+                scaler_started = true
+                tasks.push(fork {
+                    scaler_loop(queue, sse_queue, config.clone(), spawned, waiting, idle, ceiling, spawn_req, spawn_sink)
+                })
+            }
+            request_spawn(spawn_sink, claimed)
         }
         for task in move tasks {
             task.join_ok()
         }
     }
+    std.sync.Sink.release(move spawn_sink)
+    let _ = std.sync.Atomic.into_inner(move spawned)
+    let _ = std.sync.Atomic.into_inner(move waiting)
+    let _ = std.sync.Atomic.into_inner(move idle)
 }
 
-priv fn worker_loop(queue: std.sync.Channel<ConnState>, sse_queue: std.sync.Channel<SseConn>, config: ServeConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let app = vena.AppFactory.build()
-    let running: bool = true
-    while running {
-        let received: Option<ConnState> = try { .Some(queue.recv()?) } catch { _ => .None }
-        match move received {
-            .Some(state) => handle_conn(app, config, queue, sse_queue, true, move state),
-            .None => running = false,
+// Post a claimed worker count to the scaler. The channel is
+// unbounded, so this never blocks and never drops a claim; a
+// closed channel means shutdown, where spawning no longer matters.
+priv fn request_spawn(sink: std.sync.Sink<u64>, claimed: u64) {
+    if claimed == 0 { return }
+    match move sink.try_send(claimed) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+// Owns every adaptive worker fork. Blocks on spawn requests (no
+// polling), forks the claimed workers, and joins them when the
+// request channel closes at shutdown.
+priv fn scaler_loop(queue: std.sync.Channel<ConnState>, sse_queue: std.sync.Channel<SseConn>, config: ServeConfig, spawned: std.sync.Atomic<u64>, waiting: std.sync.Atomic<u64>, idle: std.sync.Atomic<u64>, max: u64, spawn_req: std.sync.Channel<u64>, spawn_sink: std.sync.Sink<u64>) needs { std.sys.Random, vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    scope {
+        let siblings: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let running: bool = true
+        while running {
+            let received: Option<u64> = try { .Some(spawn_req.recv()?) } catch { _ => .None }
+            match move received {
+                .Some(count) => {
+                    let j: u64 = 0
+                    while j < count {
+                        // Counted idle from the claim, while it
+                        // builds its App, so concurrent claims do
+                        // not over-spawn against the same backlog.
+                        let _ = idle.fetch_add(1, std.sync.Ordering.Relaxed)
+                        siblings.push(fork {
+                            worker_loop(queue, sse_queue, config.clone(), spawned, waiting, idle, max, spawn_sink)
+                        })
+                        j += 1
+                    }
+                },
+                .None => running = false,
+            }
+        }
+        for sibling in move siblings {
+            sibling.join_ok()
         }
     }
+}
+
+priv fn worker_loop(queue: std.sync.Channel<ConnState>, sse_queue: std.sync.Channel<SseConn>, config: ServeConfig, spawned: std.sync.Atomic<u64>, waiting: std.sync.Atomic<u64>, idle: std.sync.Atomic<u64>, max: u64, spawn_sink: std.sync.Sink<u64>) needs { std.sys.Random, vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let app = vena.AppFactory.build()
+    // spawned/waiting are borrowed inline atomics owned by
+    // serve(), which joins every worker (initial, acceptor- and
+    // scaler-forked) before releasing them.
+    let running: bool = true
+        while running {
+            let received: Option<ConnState> = try { .Some(queue.recv()?) } catch { _ => .None }
+            match move received {
+                .Some(state) => {
+                    let _ = idle.fetch_sub(1, std.sync.Ordering.Relaxed)
+                    pool_note_taken(spawned, waiting, max, state.ready)
+                    // Load on already-open keep-alive connections
+                    // produces no new accepts for the acceptor to
+                    // react to, so workers claim here too; the
+                    // scaler forks the siblings while this worker
+                    // serves the current connection.
+                    request_spawn(spawn_sink, pool_claim(spawned, waiting, idle, max))
+                    handle_conn(app, config, queue, sse_queue, spawned, waiting, max, true, move state)
+                    let _ = idle.fetch_add(1, std.sync.Ordering.Relaxed)
+                },
+                .None => {
+                    let _ = idle.fetch_sub(1, std.sync.Ordering.Relaxed)
+                    running = false
+                },
+            }
+        }
     app.close()
 }
 
 // Sequential single-app server, handy for tests and tiny tools.
-pub fn serve_app(app: vena.App, config: ServeConfig) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+pub fn serve_app(app: vena.App, config: ServeConfig) needs { std.sys.Random, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let listener = std.os.tcp_listen(0, config.port, 128)?
     defer std.os.close_quiet(move listener)
     let sse_cap: u64 = if config.sse_max_conns == 0 { 1024 } else { config.sse_max_conns }
     let sse_queue = std.sync.Channel.new<SseConn>(sse_cap)
     defer std.sync.Channel.close_drain(move sse_queue, { move conn => close_sse_conn(move conn) })
     std.sys.Stdio.eprintln("vena listening on http://0.0.0.0:${config.port} (sequential)")
+    // No pool in sequential mode: max 0 disables the accounting.
+    let spawned = std.sync.Atomic.new(0)
+    let waiting = std.sync.Atomic.new(0)
     scope {
         let sse_task = fork {
             sse_loop(sse_queue, config.clone())
         }
         while true {
             let conn = try { std.os.accept(listener)? } catch { _ => continue }
-            let state = ConnState { fd: move conn, buffer: "", served: 0 }
+            let state = ConnState { fd: move conn, buffer: "", served: 0, ready: true }
             let idle = std.sync.Channel.new<ConnState>(1)
-            handle_conn(app, config, idle, sse_queue, false, move state)
+            handle_conn(app, config, idle, sse_queue, spawned, waiting, 0, false, move state)
             std.sync.Channel.close_drain(move idle, { move queued => close_state(move queued) })
         }
         sse_task.join_ok()
     }
+    let _ = std.sync.Atomic.into_inner(move spawned)
+    let _ = std.sync.Atomic.into_inner(move waiting)
 }
 
 // Serve one request on a connection (recursing for keep-alive in
@@ -421,7 +814,7 @@ pub fn serve_app(app: vena.App, config: ServeConfig) needs { std.tasks.Tasks, st
 // served round-robin rather than after up to 100 requests on
 // another connection. If the queue is full, stay inline —
 // fairness degrades, the connection is never dropped for it.
-priv fn handle_conn(app: vena.App, config: ServeConfig, queue: std.sync.Channel<ConnState>, sse_queue: std.sync.Channel<SseConn>, fair: bool, move state: ConnState) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn handle_conn(app: vena.App, config: ServeConfig, queue: std.sync.Channel<ConnState>, sse_queue: std.sync.Channel<SseConn>, spawned: std.sync.Atomic<u64>, waiting: std.sync.Atomic<u64>, max: u64, fair: bool, move state: ConnState) needs { std.sys.Random, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let conn = move state.fd
     let buffer: str = state.buffer.clone()
     let served: u64 = state.served
@@ -444,19 +837,24 @@ priv fn handle_conn(app: vena.App, config: ServeConfig, queue: std.sync.Channel<
     // may wait the full 10 ms instead of spinning through the queue.
     let wait_ms: i32 = if queue.len() > 0 { 1 } else { 10 }
     if fair && buffer.is_empty() && !wait_readable(conn, wait_ms) {
-        let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
-        match move requeue(queue, move back) {
-            .Some(state) => handle_conn(app, config, queue, sse_queue, fair, move state),
+        // Poll timed out: idle keep-alive, not ready work.
+        let back = ConnState { fd: move conn, buffer: buffer.clone(), served, ready: false }
+        match move requeue(queue, spawned, waiting, max, move back) {
+            .Some(state) => handle_conn(app, config, queue, sse_queue, spawned, waiting, max, fair, move state),
             .None => (),
         }
         return
     }
-    let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
-    if extracted is .None {
+    let extracted: (Option<vena.Request>, bool) = try { next_request(conn, mut buffer)? } catch { _ => (.None, false) }
+    if extracted.1 {
+        // Framing rejected (smuggling surface): 400 and close, never
+        // reinterpret the remaining bytes as another request.
+        let resp = vena.Response.error(400, "bad request")
+        let _ = write_response(conn, resp, false, false)
         std.os.close_quiet(move conn)
         return
     }
-    let req = extracted ?? {
+    let req = extracted.0 ?? {
         std.os.close_quiet(move conn)
         return
     }
@@ -507,14 +905,16 @@ priv fn handle_conn(app: vena.App, config: ServeConfig, queue: std.sync.Channel<
         return
     }
     // Recursion depth is bounded by the 100-request keep-alive cap.
-    let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+    // Ready only when pipelined bytes are already buffered; a
+    // keep-alive connection awaiting its next request is idle.
+    let back = ConnState { fd: move conn, buffer: buffer.clone(), served, ready: !buffer.is_empty() }
     if queue.len() > 0 {
-        match move requeue(queue, move back) {
-            .Some(state) => handle_conn(app, config, queue, sse_queue, fair, move state),
+        match move requeue(queue, spawned, waiting, max, move back) {
+            .Some(state) => handle_conn(app, config, queue, sse_queue, spawned, waiting, max, fair, move state),
             .None => (),
         }
     } else {
-        handle_conn(app, config, queue, sse_queue, fair, move back)
+        handle_conn(app, config, queue, sse_queue, spawned, waiting, max, fair, move back)
     }
 }
 
@@ -530,9 +930,9 @@ priv fn close_state(move state: ConnState) needs { std.os.Libc } {
 
 // Queue a freshly accepted connection; close it when the queue is
 // full (backpressure: excess connections are refused, not parked).
-priv fn enqueue_new(queue: std.sync.Channel<ConnState>, move conn: std.os.Fd) needs { std.os.Libc } {
-    let state = ConnState { fd: move conn, buffer: "", served: 0 }
-    match move requeue(queue, move state) {
+priv fn enqueue_new(queue: std.sync.Channel<ConnState>, spawned: std.sync.Atomic<u64>, waiting: std.sync.Atomic<u64>, max: u64, move conn: std.os.Fd) needs { std.os.Libc } {
+    let state = ConnState { fd: move conn, buffer: "", served: 0, ready: true }
+    match move requeue(queue, spawned, waiting, max, move state) {
         .Some(full) => close_state(move full),
         .None => (),
     }
@@ -541,18 +941,24 @@ priv fn enqueue_new(queue: std.sync.Channel<ConnState>, move conn: std.os.Fd) ne
 // Hand a connection back to the worker queue. Returns the state
 // when the queue is full (caller keeps serving inline), .None when
 // queued or when the queue is closed (fd closed here).
-priv fn requeue(queue: std.sync.Channel<ConnState>, move state: ConnState) -> Option<ConnState> needs { std.os.Libc } {
+priv fn requeue(queue: std.sync.Channel<ConnState>, spawned: std.sync.Atomic<u64>, waiting: std.sync.Atomic<u64>, max: u64, move state: ConnState) -> Option<ConnState> needs { std.os.Libc } {
+    pool_note_queued(spawned, waiting, max, state.ready)
     match move queue.try_send(move state) {
         .Ok(_) => .None,
-        .Err(.Full { item }) => .Some(move item),
+        .Err(.Full { item }) => {
+            pool_note_taken(spawned, waiting, max, item.ready)
+            .Some(move item)
+        },
         .Err(.Closed { item }) => {
+            pool_note_taken(spawned, waiting, max, item.ready)
             close_state(move item)
             .None
         }
     }
 }
 
-priv fn dispatch(app: vena.App, config: ServeConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn dispatch(app: vena.App, config: ServeConfig, move req: vena.Request) -> vena.Response needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    app.refill_token_pools()
     if req.method == .Get || req.method == .Head {
         let static_resp = serve_static(config, req)
         if static_resp is .Some(resp) { return move resp }
@@ -563,27 +969,40 @@ priv fn dispatch(app: vena.App, config: ServeConfig, move req: vena.Request) -> 
     app.handle_at(move req, vena.unix_now())
 }
 
-priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<vena.Request> needs { std.sys.Net } fails { std.sys.IoError } {
-    while buffer.len() < 1048576 {
+// Returns (request, bad_request). bad_request means a complete head
+// failed framing validation or the head/body exceeded the caps:
+// the caller answers 400 and closes.
+priv fn next_request(conn: std.os.Fd, mut buffer: str) -> (Option<vena.Request>, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    while true {
         let split = split_request(buffer)
         if split is .Some(parts) {
             let (req, rest) = move parts
             buffer = move rest
-            return .Some(move req)
+            return (.Some(move req), false)
+        }
+        if head_is_bad(buffer) {
+            buffer = ""
+            return (.None, true)
+        }
+        // 1 MiB body cap (framing) plus 64 KiB of head.
+        if buffer.len() >= 1114112 {
+            buffer = ""
+            return (.None, true)
         }
         // 4 KiB covers a request head + small body in one recv;
         // larger bodies loop. (Was 16 KiB allocated per request.)
         let chunk = std.bytes.Bytes.with_capacity(4096)
         let n = std.sys.Net.recv(conn, mut chunk)?
         if n == 0 {
-            if buffer.is_empty() { return .None }
+            if buffer.is_empty() { return (.None, false) }
             let req = parse_request(buffer)
+            let bad: bool = req is .None
             buffer = ""
-            return req
+            return (req, bad)
         }
         buffer.push(chunk.to_str() ?? "")
     }
-    .None
+    (.None, false)
 }
 
 priv fn write_response(conn: std.os.Fd, resp: vena.Response, keep_alive: bool, head_only: bool) -> bool needs { std.os.Libc } {
@@ -703,10 +1122,13 @@ pub fn render_sse_head(headers: Vec<(str, str)>) -> str {
     let out: str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: keep-alive\r\nx-accel-buffering: no\r\n"
     for pair in headers {
         let lower: str = pair.0.lower()
-        if lower == "content-type" || lower == "content-length" || lower == "connection" || lower == "cache-control" {
+        if lower == "content-type" || lower == "content-length" || lower == "connection" || lower == "cache-control" || lower == "transfer-encoding" {
             continue
         }
-        out.push("${pair.0}: ${pair.1}\r\n")
+        if !render_header_name_ok(pair.0) {
+            continue
+        }
+        out.push("${pair.0}: ${render_header_value_clean(pair.1)}\r\n")
     }
     out.push("\r\n")
     out
@@ -719,7 +1141,8 @@ pub fn render_sse_head(headers: Vec<(str, str)>) -> str {
 // text frames go to the app.ws handler. The reserved path
 // /__vena/live?path=/page is a LiveView session: it subscribes to
 // "live:<path>", re-renders on publish/event, and pushes patches.
-priv fn handle_ws(app: vena.App, conn: std.os.Fd, req: vena.Request, leftover: str) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+priv fn handle_ws(app: vena.App, conn: std.os.Fd, req: vena.Request, leftover: str) needs { std.sys.Random, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    app.refill_token_pools()
     let key: str = req_header(req, "sec-websocket-key") ?? ""
     if key.is_empty() {
         let resp = vena.Response.error(400, "missing sec-websocket-key")
@@ -926,7 +1349,7 @@ priv fn close_sse_state(move state: SseState) needs { std.os.Libc } {
 // Subscribe first (so no publish is missed), let an optional GET
 // handler supply the initial batch, then hand the socket to the
 // SSE loop. Always consumes the connection.
-priv fn handle_sse(app: vena.App, config: ServeConfig, sse_queue: std.sync.Channel<SseConn>, move conn: std.os.Fd, req: vena.Request, topic: str) needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn handle_sse(app: vena.App, config: ServeConfig, sse_queue: std.sync.Channel<SseConn>, move conn: std.os.Fd, req: vena.Request, topic: str) needs { std.sys.Random, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if !app.has_channels() {
         let resp = vena.Response.error(503, "sse needs channels: wire app.with_channels(...) in the AppFactory")
         let _ = write_response(conn, resp, false, false)

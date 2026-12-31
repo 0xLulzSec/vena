@@ -12,9 +12,11 @@ pub layer MyApp(move db: std.sync.Shared<std.sync.Mutex<vena.MemoryDb>>, move se
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MyApp(move vena.db_open(), move vena.sessions_open()) } {
-        let port_text: str = std.sys.Env.var("PORT") ?? "3000"
-        let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
-        vena_http.serve(vena_http.ServeConfig { port, workers: 8, static_dir: "public", static_prefix: "/public/" })?
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { MyApp(move vena.db_open(), move vena.sessions_open()) } {
+            let port_text: str = std.sys.Env.var("PORT") ?? "3000"
+            let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
+            vena_http.serve(vena_http.ServeConfig { port, workers: 0, static_dir: "public", static_prefix: "/public/" })?
+        }
     }
 }

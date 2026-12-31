@@ -17,3 +17,17 @@ test "sse response format" {
     assert resp.body == "data: hello\n\ndata: world\n\n"
     assert sse_event("note", "{}") == "event: note\ndata: {}\n\n"
 }
+
+test "queue capacity is backpressure, not unbounded growth" {
+    let q = queue_open_with_capacity(2)
+    assert queue_push(q, "a", "{}")
+    assert queue_push(q, "b", "{}")
+    assert !queue_push(q, "c", "{}")
+    assert queue_push_at(q, "d", "{}", 0, 0) == 0
+    assert queue_len(q) == 2
+    let first = queue_pop(q) ?? Job { name: "", payload: "" }
+    assert first.name == "a"
+    assert queue_push(q, "c", "{}")
+    assert queue_len(q) == 2
+    std.sync.Shared.release_mutex(move q)
+}

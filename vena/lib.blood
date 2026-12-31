@@ -79,10 +79,17 @@ pub struct Context {
     security: Option<std.sync.Shared<std.sync.Mutex<SecurityStore>>> = .None,
     // Unix seconds at request time; 0 = no clock supplied.
     now: u64 = 0,
+    // CORS policy copied from the App (see App.with_cors).
+    cors_origins: Vec<str> = [],
+    cors_allow_any_public: bool = false,
+    cors_allow_credentials: bool = false,
 }
 
 priv fn close_ctx(move ctx: Context) {
-    let Context { request, params, db, sessions, queue, db_actor, db_readers, channels, admin, security, now } = move ctx
+    let Context { request, params, db, sessions, queue, db_actor, db_readers, channels, admin, security, now, cors_origins, cors_allow_any_public, cors_allow_credentials } = move ctx
+    let _ = cors_origins
+    let _ = cors_allow_any_public
+    let _ = cors_allow_credentials
     let _ = now
     let _ = admin
     match move db {
@@ -273,6 +280,9 @@ pub struct App {
     admin: Option<AdminConfig> = .None,
     security: Option<std.sync.Shared<std.sync.Mutex<SecurityStore>>> = .None,
     now: u64 = 0,
+    cors_origins: Vec<str> = [],
+    cors_allow_any_public: bool = false,
+    cors_allow_credentials: bool = false,
 }
 
 pub fn App.with_db(mut app: App, move db: std.sync.Shared<std.sync.Mutex<MemoryDb>>) {
@@ -416,19 +426,24 @@ priv fn make_ctx_at(app: App, move request: Request, move params: Vec<(str, str)
         .Some(handle) => .Some(handle.share()),
         .None => .None,
     }
-    Context { request: move request, params: move params, db, sessions, queue, db_actor, db_readers, channels, admin: app.admin.clone(), security, now }
+    Context { request: move request, params: move params, db, sessions, queue, db_actor, db_readers, channels, admin: app.admin.clone(), security, now, cors_origins: app.cors_origins.clone(), cors_allow_any_public: app.cors_allow_any_public, cors_allow_credentials: app.cors_allow_credentials }
 }
 
 pub fn App.new() -> App {
-    App { routes: [], pages: [], ws_routes: [], sse_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, db_readers: .None, channels: .None, admin: .None, security: .None, now: 0 }
+    App { routes: [], pages: [], ws_routes: [], sse_routes: [], live_routes: [], befores: [], afters: [], layout: .None, not_found_page: .None, db: .None, sessions: .None, queue: .None, db_actor: .None, db_readers: .None, channels: .None, admin: .None, security: .None, now: 0, cors_origins: [], cors_allow_any_public: false, cors_allow_credentials: false }
 }
 
 // API route handlers, Next.js route.ts style.
 pub fn App.add(mut app: App, method: Method, pattern: str, handler: fn(Context) -> Response) {
+    // First route reserves room for a typical app: App build is
+    // on the cold-start path (one build per worker), and growing
+    // 1-2-4-8-16 reallocates and copies the table each time.
+    if app.routes.is_empty() { app.routes.reserve(16) }
     app.routes.push(Route { method, pattern: pattern.clone(), handler, summary: "" })
 }
 
 pub fn App.add_doc(mut app: App, method: Method, pattern: str, summary: str, handler: fn(Context) -> Response) {
+    if app.routes.is_empty() { app.routes.reserve(16) }
     app.routes.push(Route { method, pattern: pattern.clone(), handler, summary: summary.clone() })
 }
 
@@ -440,6 +455,7 @@ pub fn App.delete(mut app: App, pattern: str, handler: fn(Context) -> Response) 
 
 // Server-rendered pages, Next.js page.tsx style.
 pub fn App.page(mut app: App, pattern: str, page: fn(Context) -> str) {
+    if app.pages.is_empty() { app.pages.reserve(8) }
     app.pages.push(PageRoute { pattern: pattern.clone(), page })
 }
 
@@ -474,10 +490,12 @@ pub fn App.with_not_found(mut app: App, page: fn(Context) -> str) {
 
 // Middleware: before may short-circuit, after may rewrite the response.
 pub fn App.before(mut app: App, hook: fn(Context) -> Option<Response>) {
+    if app.befores.is_empty() { app.befores.reserve(4) }
     app.befores.push(hook)
 }
 
 pub fn App.after(mut app: App, hook: fn(Context, mut Response)) {
+    if app.afters.is_empty() { app.afters.reserve(4) }
     app.afters.push(hook)
 }
 

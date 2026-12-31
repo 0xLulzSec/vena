@@ -21,3 +21,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 SQLite (vena-sqlite/vendor/) is in the public domain; see sqlite.org.
+
+The stb headers in vena-image/vendor/ (stb_image.h,
+stb_image_write.h, stb_image_resize.h) are public domain,
+dual-licensed MIT where public domain is not recognized; see the
+license text at the end of each header and vena-image/README.md.
+vena-image/vendor/vena_image.c is Vena's own code, MIT as above.

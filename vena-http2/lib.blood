@@ -304,7 +304,7 @@ priv fn h2_now_ms() -> u64 needs { std.sys.Clock } {
 // and are ticked (publish envelopes + heartbeat) between polls so
 // other streams on the same connection keep flowing.
 priv fn serve_socket(app: vena.App, config: H2Config2, move socket: http.H2Socket)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
     let served: u64 = 0
     let pending: Vec<PendingReq> = []
     let sse_streams: Vec<SseStream> = []
@@ -439,7 +439,7 @@ priv fn remove_sse_stream(mut streams: Vec<SseStream>, stream: u32) {
 // One fully-assembled request. Returns false when the connection
 // is dead and the socket loop should stop.
 priv fn complete_request(app: vena.App, config: H2Config2, mut socket: http.H2Socket, mut sse_streams: Vec<SseStream>, stream: u32, headers: Vec<http.H2Field>, body: Vec<u8>) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
     let message = http.H2Message { headers: headers.clone(), body: body.clone(), trailers: [] }
     let req = to_request(message)
     if req is .None {
@@ -588,7 +588,8 @@ priv fn tick_sse(mut socket: http.H2Socket, mut streams: Vec<SseStream>, config:
 }
 
 priv fn dispatch_req(app: vena.App, config: H2Config2, move req: vena.Request) -> (vena.Response, bool)
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    app.refill_token_pools()
     let head_only: bool = req.method == .Head
     if req.method == .Get || req.method == .Head {
         let path = vena_http.static_path(config.static_dir, config.static_prefix, req.path)

@@ -33,7 +33,7 @@ pub struct TlsConfig {
     handshake_timeout_ms: u64 = 10000,
 }
 
-pub fn serve_tls(config: TlsConfig) needs { vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } fails { std.os.Errno, std.sys.IoError, tls.Error, tls.ServerConfigError } {
+pub fn serve_tls(config: TlsConfig) needs { std.sys.Random, vena.AppFactory, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } fails { std.os.Errno, std.sys.IoError, tls.Error, tls.ServerConfigError } {
     let resolved = resolve_pem(config)?
     // Fail fast on a bad identity before opening the listener.
     let probe = open_identity(resolved)?
@@ -93,7 +93,7 @@ priv fn open_identity(config: TlsConfig) -> tls.Server needs { tls.Tls } fails {
     })?
 }
 
-priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: TlsConfig) needs { vena.AppFactory, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: TlsConfig) needs { std.sys.Random, vena.AppFactory, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
     let app = vena.AppFactory.build()
     let server_opt: Option<tls.Server> = try open_identity(config)
     let server = match move server_opt {
@@ -116,7 +116,7 @@ priv fn worker_loop(queue: std.sync.Channel<std.os.Fd>, config: TlsConfig) needs
     app.close()
 }
 
-priv fn handle_conn(app: vena.App, server: tls.Server, config: TlsConfig, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+priv fn handle_conn(app: vena.App, server: tls.Server, config: TlsConfig, move conn: std.os.Fd) needs { std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
     let nb: Result<u64, std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(conn, true)?
         Result.Ok(0)
@@ -157,7 +157,7 @@ priv fn handshake(move hs: tls.io.Handshake, timeout_ms: u64) -> Option<tls.io.S
     }
 }
 
-priv fn serve_stream(app: vena.App, config: TlsConfig, move stream: tls.io.Stream) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+priv fn serve_stream(app: vena.App, config: TlsConfig, move stream: tls.io.Stream) needs { std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
     let buffer: str = ""
     let served: u64 = 0
     let idle: u64 = 0
@@ -192,7 +192,15 @@ priv fn serve_stream(app: vena.App, config: TlsConfig, move stream: tls.io.Strea
                 }
             }
         }
-        if buffer.len() >= 1048576 {
+        if vena_http.head_is_bad(buffer) {
+            let resp = vena.Response.error(400, "bad request")
+            match move write_response(move cur, resp, false, false) {
+                .Some(next) => close_stream(move next),
+                .None => (),
+            }
+            return
+        }
+        if buffer.len() >= 1114112 {
             close_stream(move cur)
             return
         }
@@ -225,7 +233,8 @@ priv fn serve_stream(app: vena.App, config: TlsConfig, move stream: tls.io.Strea
     }
 }
 
-priv fn dispatch(app: vena.App, config: TlsConfig, move req: vena.Request) -> vena.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn dispatch(app: vena.App, config: TlsConfig, move req: vena.Request) -> vena.Response needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    app.refill_token_pools()
     if req.method == .Get || req.method == .Head {
         let path = vena_http.static_path(config.static_dir, config.static_prefix, req.path)
         if path is .Some(file) {
@@ -349,7 +358,8 @@ priv fn write_bytes(move stream: tls.io.Stream, data: Vec<u8>) -> Option<tls.io.
     }
 }
 
-priv fn handle_ws_tls(app: vena.App, config: TlsConfig, move stream: tls.io.Stream, req: vena.Request, leftover: str) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+priv fn handle_ws_tls(app: vena.App, config: TlsConfig, move stream: tls.io.Stream, req: vena.Request, leftover: str) needs { std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    app.refill_token_pools()
     let key: str = vena_http.req_header(req, "sec-websocket-key") ?? ""
     if key.is_empty() {
         let resp = vena.Response.error(400, "missing sec-websocket-key")
@@ -403,7 +413,7 @@ priv fn handle_ws_tls(app: vena.App, config: TlsConfig, move stream: tls.io.Stre
 
 // Returns the stream on clean close (caller shuts it down), .None
 // when the stream already failed/was closed inside a write.
-priv fn ws_tls_loop(app: vena.App, move stream: tls.io.Stream, req: vena.Request, sub_id: u64, live_path: str, last_html: str, move buffer: Vec<u8>) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+priv fn ws_tls_loop(app: vena.App, move stream: tls.io.Stream, req: vena.Request, sub_id: u64, live_path: str, last_html: str, move buffer: Vec<u8>) -> Option<tls.io.Stream> needs { std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Clock, tls.Tls } {
     loop (cur: tls.io.Stream = move stream, buffer: Vec<u8> = move buffer, last_html: str = last_html.clone()) {
         let replies: Vec<Vec<u8>> = []
         // Broadcasts / presence / live triggers waiting in the mailbox.

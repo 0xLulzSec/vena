@@ -1,6 +1,104 @@
 # Changelog
 
-## Unreleased — list-endpoint + RSS tuning
+## v0.4.1 — in preparation (not tagged yet)
+
+Reconciles the local tree with GitHub `main` (77905ec): the three
+passes below were local-only, plus README/LICENSE/known-limits
+corrections (core caps Clock/Fs/Net, stb attribution, fetch example
+pinned to the published `@v0.4.0`), `queue_persist_push` error
+propagation, and the `strlen` FFI symbol in vena-sqlite. Workspace
+is now 119 tests, all passing in one full workspace run
+(`blood test --timeout 120`; the docs crypto tests can exceed the
+default 30 s timeout on a loaded machine).
+
+### ASVS critical fixes
+
+- Session tokens are 32-byte CSPRNG values pre-minted into a pool
+  (store open + adapter refill), never derived from a secret, user
+  id, or counter; an empty pool fails closed. Default session TTL
+  is 7 days. Cookies are `Secure` by default with explicitly named
+  insecure development variants, and cookie names/values are
+  sanitized against header break-out.
+- CSRF fails closed: no security store, a secret under 16
+  characters, or an invalid token means 403 on mutating requests,
+  including login posts (signed pre-session double-submit token).
+  Exempt prefixes match on the normalized path only. Rate limiting
+  trusts forwarded client headers only with `trust_proxy: true`.
+- HTTP framing refuses request-smuggling shapes (duplicate or
+  non-decimal `Content-Length`, any `Transfer-Encoding`, obs-fold,
+  bare CR/LF, duplicate `Host`, oversized bodies) with 400 and
+  connection close; response rendering strips CR/LF and controls
+  from header values and drops invalid or adapter-owned headers.
+- CORS is allowlist-first (`app.with_cors([...])` reflects exact
+  origins with `Vary: Origin`); `*` requires the explicit
+  `app.cors_allow_any_public()` opt-in.
+
+### Cold start beats Axum on restart (readiness gate)
+
+- `vena-http serve_gated(config, gate)`: listener binds and
+  workers build Apps immediately, nothing is accepted (health
+  included) until the `WaitFlag` gate is notified. The example
+  overlaps HTTP setup with DB open/migrate/seed + pool start and
+  opens the gate only when every endpoint can be served.
+- `vena-sqlite run_pool_with_conn(...)` adopts the boot
+  connection as pool writer (one SQLite open per process, no
+  checkpoint+reopen); `vena_sqlite.exists(...)` probe;
+  `migrate` is one applied-names read + one exec batch in one
+  transaction. Example restart is a single initialized probe.
+- Idle-aware worker claims (first connection is not a backlog),
+  lazy scaler task, pool task becomes first reader (no reader
+  thread at boot), listening line off the acceptor path,
+  route/page/hook capacity reserved on first push.
+- Cold start on instabox (tight poll, interleaved): restart
+  median now below Axum (quiet 40 rounds: 2.03 vs 2.19 ms;
+  paired −0.25…−0.38 ms in two noisy 100-round sessions).
+  Fresh unmigrated DB still trails Axum (migration commit
+  before health; gap narrowed ~4×). Idle 7 threads / ~4.9 MiB.
+  Throughput paired medians: no regression beyond noise.
+  See BENCHMARK.md fifth pass.
+- 119 tests in the full workspace run noted above.
+
+### Adaptive workers + lazy readers (cold start)
+
+- `vena-http` worker pool is adaptive: `ServeConfig.workers` is
+  the ceiling (0 = two per CPU, clamped 4..32), new
+  `min_workers` (default 0 = 1) spawns at boot, and the pool
+  grows toward the ceiling as ready connections queue (acceptor
+  claims on bursts, workers claim for load on open keep-alive
+  connections, one scaler task forks; idle keep-alive does not
+  grow the pool, workers never retire). `min_workers == workers`
+  pre-spawns as before. Example env: `MIN_WORKERS`.
+- `vena-sqlite run_pool` readers are lazy: none open at boot,
+  first read wakes the first reader, siblings fork under read
+  backlog up to the ceiling. (Breaking: `run_actor` /
+  `run_actor_owned` now need `std.tasks.Tasks`.)
+- Cold start on instabox, tight-poll medians: Vena 2.43 ms vs
+  Axum 2.42 ms vs pre-pass Vena 2.45 ms (30 spawns) — level with
+  Axum, not ahead. Idle after one health check: 8 threads /
+  4,972 KiB vs 14 / 5,452 KiB before; paired A/B throughput
+  medians show no regression beyond noise. See BENCHMARK.md
+  fourth pass.
+- 108/108 tests green.
+
+### Group commit (POST tail)
+
+- DB actor group commit: queued writes execute in one transaction
+  (cap 64), replies only after commit; no batching timer, lone
+  writes keep autocommit, failed batch commit rolls back with
+  `ok=false` replies. POST p99 vs Axum: level (5.2 vs 5.7 ms) →
+  ahead in paired instabox runs (1.7 vs 9.1 ms post-only).
+- `insert_row` is one `INSERT … RETURNING *` statement.
+- Explicit durability config: `open_with` / `run_pool_with` /
+  example `DB_SYNCHRONOUS` (default `NORMAL`, `FULL` measured at
+  12.4k POST rps with group commit, `OFF` only by name, unknown
+  names fall back to NORMAL). `wal_autocheckpoint=8192`.
+- Cold-start trims: migration fast path + one-transaction
+  migrations, reader pragma trim, `limit 1` seed check. Cold
+  still trails Axum's minimal baseline by ~1–3 ms (structural:
+  migrations + pool + 8 workers vs one connection, three routes).
+- 105/105 tests green. See BENCHMARK.md third pass.
+
+### List-endpoint + RSS tuning
 
 - `ctx.sqlite_list_json(table, [.Int("id"), .Text("title"), .Bool("done")])`:
   the driver renders the JSON array while stepping the prepared
