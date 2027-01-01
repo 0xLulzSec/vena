@@ -49,7 +49,7 @@ test "info reads dimensions and format" {
         let bmp = make_bmp(64, 48)
         let found = info(bmp)
         assert found.is_some()
-        let meta = found ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        let meta = found ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
         assert meta.width == 64 && meta.height == 48 && meta.format == "bmp"
         assert info([1, 2, 3]).is_none()
     }
@@ -60,19 +60,19 @@ test "resize, width variant, thumbnail, convert verify output dimensions" {
         let bmp = make_bmp(64, 48)
 
         let exact = resize(bmp.clone(), 32, 32, .Png, 82) ?? []
-        let exact_meta = info(exact.clone()) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        let exact_meta = info(exact.clone()) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
         assert exact_meta.width == 32 && exact_meta.height == 32 && exact_meta.format == "png"
 
         let wide = resize_width(bmp.clone(), 16, .Jpeg, 80) ?? []
-        let wide_meta = info(wide.clone()) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        let wide_meta = info(wide.clone()) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
         assert wide_meta.width == 16 && wide_meta.height == 12 && wide_meta.format == "jpeg"
 
         let thumb = thumbnail(bmp.clone(), 20, 20, .Png, 82) ?? []
-        let thumb_meta = info(thumb) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        let thumb_meta = info(thumb) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
         assert thumb_meta.width == 20 && thumb_meta.height == 20
 
         let converted = convert(bmp.clone(), .Jpeg, 90) ?? []
-        let conv_meta = info(converted) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        let conv_meta = info(converted) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
         assert conv_meta.width == 64 && conv_meta.height == 48 && conv_meta.format == "jpeg"
 
         let set = variants(bmp, [48, 24, 12], .Jpeg, 75)
@@ -88,7 +88,7 @@ test "img_response honours w/h/fmt query and cache headers" {
         let resp = img_response(ctx, bmp)
         assert resp.status == 200 && resp.content_type == "image/png"
         assert resp.headers.len() == 1 && resp.headers[0].0 == "Cache-Control"
-        let meta = info(resp.bytes) ?? Info { width: 0, height: 0, channels: 0, format: "" }
+        let meta = info(resp.bytes) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
         assert meta.width == 20 && meta.height == 20
         let vena.Context { request, params, db, sessions, queue, db_actor, db_readers, channels, admin, security, now } = move ctx
         match move db { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
@@ -98,5 +98,213 @@ test "img_response honours w/h/fmt query and cache headers" {
         match move db_readers { .Some(h) => std.sync.Sink.release(move h), .None => () }
         match move channels { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
         match move security { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+    }
+}
+
+priv fn take_bytes(bytes: Vec<u8>, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n && i < bytes.len() { out.push(bytes[i]); i += 1 }
+    out
+}
+
+// Insert an EXIF APP1 segment (orientation tag) right after JPEG SOI.
+priv fn jpeg_with_orientation(jpeg: Vec<u8>, orientation: u64, big_endian: bool) -> Vec<u8> {
+    let tiff: Vec<u8> = []
+    if big_endian {
+        tiff.push(77); tiff.push(77); tiff.push(0); tiff.push(42)
+        tiff.push(0); tiff.push(0); tiff.push(0); tiff.push(8)
+        tiff.push(0); tiff.push(1)
+        tiff.push(1); tiff.push(18); tiff.push(0); tiff.push(3)
+        tiff.push(0); tiff.push(0); tiff.push(0); tiff.push(1)
+        tiff.push(0); tiff.push(orientation.to_u8()); tiff.push(0); tiff.push(0)
+        tiff.push(0); tiff.push(0); tiff.push(0); tiff.push(0)
+    } else {
+        tiff.push(73); tiff.push(73); tiff.push(42); tiff.push(0)
+        tiff.push(8); tiff.push(0); tiff.push(0); tiff.push(0)
+        tiff.push(1); tiff.push(0)
+        tiff.push(18); tiff.push(1); tiff.push(3); tiff.push(0)
+        tiff.push(1); tiff.push(0); tiff.push(0); tiff.push(0)
+        tiff.push(orientation.to_u8()); tiff.push(0); tiff.push(0); tiff.push(0)
+        tiff.push(0); tiff.push(0); tiff.push(0); tiff.push(0)
+    }
+    let seg_len: u64 = 2 + 6 + tiff.len()
+    let out: Vec<u8> = []
+    out.push(jpeg[0]); out.push(jpeg[1])
+    out.push(255); out.push(225)
+    out.push((seg_len / 256).to_u8()); out.push((seg_len % 256).to_u8())
+    out.push(69); out.push(120); out.push(105); out.push(102); out.push(0); out.push(0)
+    for b in tiff { out.push(b) }
+    let i: u64 = 2
+    while i < jpeg.len() { out.push(jpeg[i]); i += 1 }
+    out
+}
+
+// Pixel (r, g, b) from a 32-bit BMP as written by stb_image_write.
+priv fn bmp_pixel(bmp: Vec<u8>, x: u64, y: u64) -> (u64, u64, u64) {
+    let offset: u64 = bmp[10].to_u64() + bmp[11].to_u64() * 256
+    let w: u64 = bmp[18].to_u64() + bmp[19].to_u64() * 256
+    let h: u64 = bmp[22].to_u64() + bmp[23].to_u64() * 256
+    let row: u64 = h - 1 - y
+    let at: u64 = offset + (row * w + x) * 4
+    (bmp[at + 2].to_u64(), bmp[at + 1].to_u64(), bmp[at].to_u64())
+}
+
+priv fn release_ctx(move ctx: vena.Context) {
+    let vena.Context { request, params, db, sessions, queue, db_actor, db_readers, channels, admin, security, now } = move ctx
+    match move db { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+    match move sessions { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+    match move queue { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+    match move db_actor { .Some(h) => std.sync.Sink.release(move h), .None => () }
+    match move db_readers { .Some(h) => std.sync.Sink.release(move h), .None => () }
+    match move channels { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+    match move security { .Some(h) => std.sync.Shared.release_mutex(move h), .None => () }
+}
+
+test "webp encode is lossless-shaped VP8L with header info" {
+    provide { Image } {
+        let bmp = make_bmp(64, 48)
+        let webp = convert(bmp.clone(), .Webp, 82) ?? []
+        assert webp.len() > 20
+        assert webp[0] == 82 && webp[1] == 73 && webp[2] == 70 && webp[3] == 70
+        assert webp[8] == 87 && webp[9] == 69 && webp[10] == 66 && webp[11] == 80
+        assert webp[12] == 86 && webp[15] == 76
+        let meta = info(webp.clone()) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
+        assert meta.width == 64 && meta.height == 48 && meta.format == "webp"
+        let small = resize_width(bmp.clone(), 16, .Webp, 82) ?? []
+        let small_meta = info(small) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
+        assert small_meta.width == 16 && small_meta.height == 12
+        // Solid colour must compress far below raw RGBA size via LZ77.
+        let solid = make_bmp(1, 1)
+        let solid_webp = resize(solid, 128, 128, .Webp, 82) ?? []
+        assert solid_webp.len() > 0 && solid_webp.len() < 4096
+        // Truncated / lying WebP headers are rejected, not trusted.
+        assert info(take_bytes(webp.clone(), 16)).is_none()
+        let lying: Vec<u8> = webp.clone()
+        lying[16] = 255; lying[17] = 255; lying[18] = 255; lying[19] = 127
+        assert info(lying).is_none()
+    }
+}
+
+test "avif encode is valid AVIF or fails closed without libaom" {
+    provide { Image } {
+        let bmp = make_bmp(64, 48)
+        match convert(bmp.clone(), .Avif, 90) {
+            .Some(avif) => {
+                assert avif.len() > 32
+                assert avif[4] == 102 && avif[5] == 116 && avif[6] == 121 && avif[7] == 112
+                assert avif[8] == 97 && avif[9] == 118 && avif[10] == 105 && avif[11] == 102
+                let meta = info(avif) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
+                assert meta.width == 64 && meta.height == 48 && meta.format == "avif"
+            }
+            .None => {
+                // No system libaom on this machine: fail-closed is
+                // the documented behaviour, never a fake container.
+                assert true
+            }
+        }
+        assert info([0, 0, 0, 24, 102, 116, 121, 112, 97, 118, 105, 102]).is_none()
+    }
+}
+
+test "exif orientation is applied and malformed exif ignored" {
+    provide { Image } {
+        let bmp = make_bmp(64, 48)
+        let jpeg = convert(bmp.clone(), .Jpeg, 95) ?? []
+        assert exif_orientation(jpeg.clone()) == 0
+        // Orientation 6 (rotate 90 CW): display dims swap everywhere.
+        let rotated = jpeg_with_orientation(jpeg.clone(), 6, false)
+        assert exif_orientation(rotated.clone()) == 6
+        let meta = info(rotated.clone()) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
+        assert meta.width == 48 && meta.height == 64 && meta.orientation == 6
+        let out_bmp = convert(rotated.clone(), .Bmp, 90) ?? []
+        let out_meta = info(out_bmp) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
+        assert out_meta.width == 48 && out_meta.height == 64
+        // Big-endian TIFF parses too.
+        let rotated_be = jpeg_with_orientation(jpeg.clone(), 8, true)
+        assert exif_orientation(rotated_be) == 8
+        // Orientation 2 flips horizontally: left/right pixels swap.
+        let plain_bmp = convert(jpeg.clone(), .Bmp, 90) ?? []
+        let flipped = jpeg_with_orientation(jpeg.clone(), 2, false)
+        let flipped_bmp = convert(flipped, .Bmp, 90) ?? []
+        let left = bmp_pixel(plain_bmp.clone(), 2, 24)
+        let flipped_right = bmp_pixel(flipped_bmp, 61, 24)
+        assert left.0 == flipped_right.0 && left.1 == flipped_right.1 && left.2 == flipped_right.2
+        // Out-of-range orientation values are ignored, not applied.
+        let bogus = jpeg_with_orientation(jpeg.clone(), 9, false)
+        assert exif_orientation(bogus.clone()) == 0
+        let bogus_meta = info(bogus) ?? Info { width: 0, height: 0, channels: 0, format: "", orientation: 0 }
+        assert bogus_meta.width == 64 && bogus_meta.height == 48
+        // Truncated APP1 segment: no orientation, transform still works.
+        let trunc: Vec<u8> = take_bytes(rotated.clone(), 12)
+        assert exif_orientation(trunc) == 0
+    }
+}
+
+test "disk variant cache hits, self-heals, prunes only its own files" {
+    provide { Image, std.sys.Host } {
+        let dir: str = "/tmp/vena-image-cache-test"
+        let _ = cache_prune(dir.clone(), 0)
+        let bmp = make_bmp(64, 48)
+        let first = cached_variant(dir.clone(), bmp.clone(), 16, 0, .Webp, 82) ?? []
+        assert first.len() > 20 && first[12] == 86 && first[15] == 76
+        let second = cached_variant(dir.clone(), bmp.clone(), 16, 0, .Webp, 82) ?? []
+        assert first == second
+        // A different width is a different cache entry.
+        let other = cached_variant(dir.clone(), bmp.clone(), 32, 0, .Webp, 82) ?? []
+        assert other.len() > 0 && other != first
+        // Corrupt every cache file: next call must regenerate, never
+        // serve the corrupt bytes.
+        let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => [] }
+        let cache_files: u64 = 0
+        for entry in entries {
+            match entry.kind {
+                .File => {
+                    if entry.name.ends_with(".webp") {
+                        cache_files += 1
+                        let _ = try { std.sys.Fs.write_atomic("${dir}/${entry.name}", [1, 2, 3])? } catch { _ => () }
+                    }
+                }
+                _ => (),
+            }
+        }
+        assert cache_files == 2
+        let healed = cached_variant(dir.clone(), bmp.clone(), 16, 0, .Webp, 82) ?? []
+        assert healed == first
+        // Prune removes cache files but leaves foreign files alone.
+        let _ = try { std.sys.Fs.write_atomic("${dir}/keep.txt", [107, 101, 101, 112])? } catch { _ => () }
+        let removed: u64 = cache_prune(dir.clone(), 0)
+        assert removed > 0
+        let kept: Vec<u8> = try { std.sys.Fs.read("${dir}/keep.txt")? } catch { _ => [] }
+        assert kept.len() == 4
+        let _ = try { std.sys.Fs.remove("${dir}/keep.txt")? } catch { _ => () }
+        // A traversal-shaped dir never becomes a cache path; the
+        // transform itself still succeeds uncached.
+        let uncached = cached_variant("../vena-image-escape", bmp.clone(), 16, 0, .Webp, 82) ?? []
+        assert uncached == first
+    }
+}
+
+test "img_response rejects unknown format and huge dimensions" {
+    provide { Image } {
+        let bmp = make_bmp(64, 48)
+        let req = vena.Request.new(.Get, "/img?w=20&fmt=webp&q=85")
+        let ctx = vena.Context { request: req }
+        let resp = img_response(ctx, bmp.clone())
+        assert resp.status == 200 && resp.content_type == "image/webp"
+        release_ctx(move ctx)
+        let req2 = vena.Request.new(.Get, "/img?w=20&fmt=exe")
+        let ctx2 = vena.Context { request: req2 }
+        let resp2 = img_response(ctx2, bmp.clone())
+        assert resp2.status == 400
+        release_ctx(move ctx2)
+        let req3 = vena.Request.new(.Get, "/img?w=99999&fmt=png")
+        let ctx3 = vena.Context { request: req3 }
+        let resp3 = img_response(ctx3, bmp.clone())
+        assert resp3.status == 400
+        release_ctx(move ctx3)
+        assert resize(bmp.clone(), 20000, 10, .Png, 82).is_none()
+        assert convert([1, 2, 3], .Webp, 82).is_none()
+        assert convert([], .Avif, 82).is_none()
     }
 }

@@ -483,7 +483,7 @@ vena_image.resize(bytes, 800, 600, .Jpeg, 82)
 vena_image.resize_width(bytes, 800, .Png, 90)
 vena_image.thumbnail(bytes, 320, 320, .Jpeg, 82)
 vena_image.variants(bytes, [320, 640, 1280], .Jpeg, 82)</code></pre>
-<p><code>vena-image</code> uses public-domain stb headers for decode, resize, and encode. Input includes PNG, JPEG, GIF first frame, BMP, WebP, TGA, PSD, HDR, and PNM; output is PNG, JPEG, or BMP. There is no WebP/AVIF encode, EXIF orientation handling, or disk variant cache yet. The <code>/img?w=&amp;h=&amp;fmt=&amp;q=</code> helper emits immutable cache headers.</p>
+<p><code>vena-image</code> uses public-domain stb headers for decode and resize. Input includes PNG, JPEG, GIF first frame, BMP, TGA, PSD, HDR, and PNM; output is PNG, JPEG, BMP, WebP (lossless VP8L, own encoder), or AVIF (system libaom at runtime, fails closed when absent). EXIF orientation is applied before every transform, and <code>cached_variant</code> keeps a content-keyed disk variant cache. The <code>/img?w=&amp;h=&amp;fmt=&amp;q=</code> helper emits immutable cache headers.</p>
 "#,
         },
         Page {
