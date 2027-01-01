@@ -18,7 +18,7 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.28 (pre-alpha upstream). Workspace tests: **119 tests**
+> Blood 0.0.29 (pre-alpha upstream). Workspace tests: **119 tests**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`; the
 > docs crypto tests may need a longer `--timeout` on a loaded
 > machine). The bundled
@@ -187,7 +187,7 @@ WebSocket client checks against the example app):
 
 ### Prerequisites
 
-- Blood 0.0.28 (`blood` on your `PATH`). Vena is developed and tested
+- Blood 0.0.29 (`blood` on your `PATH`). Vena is developed and tested
   against this version; Blood is pre-alpha, so expect API movement
   upstream.
 - A C compiler toolchain for `blood build` (Blood links native code;
@@ -1366,7 +1366,95 @@ verified:
 
 ## Benchmark
 
-Identical endpoints vs Next.js, Nuxt, SvelteKit, Laravel, Django, FastAPI, Express, Fiber, Gin and Axum, 32 keep-alive connections, median of 3×10s, on a 4-vCPU instabox machine (see [BENCHMARK.md](BENCHMARK.md) for method, variance and caveats): after the list/RSS tuning pass Vena leads all four endpoints — `GET /api/health` 222k req/s, `GET /` 232k, `GET /api/notes` (100-row SQLite list as JSON) 77.7k vs Axum's 42.3k, `POST /api/notes` 61k — with the lowest RSS of the set (7.5 MiB vs Axum 10.5), in a 2.5 MB binary with 7 ms cold start. A group-commit pass then took the POST tail from level-with-Axum (p99 5.2 vs 5.7 ms) to clearly ahead in paired runs (71k req/s, p99 1.7 ms vs Axum 34k, 9.1 ms); an adaptive-worker pass (boot with one worker and no reader connections, grow under load) brought cold start level with Axum's minimal baseline (tight-poll medians 2.43 vs 2.42 ms), and a cold-start pass (readiness-gated parallel boot, one SQLite open per process, idle-aware worker claims, lazy scaler/reader threads) then put Vena's restart median clearly below Axum's in paired interleaved runs (2.03 vs 2.19 ms in a quiet 40-round session; paired −0.25…−0.38 ms across two noisy 100-round sessions, faster in 57–59/100 rounds) at 7 idle threads / ~4.9 MiB, with no throughput regression beyond noise — while a fresh, unmigrated database still trails Axum, because Vena commits the migration before health answers and the baseline runs none. See BENCHMARK.md. Production tuning: `ACCESS_LOG=0 DB_READERS=2`, adaptive workers. The docs site in `docs/` is Vena serving its own documentation.
+Measured 2026-12-31 on instabox `render` (4 vCPU / 8 GiB; the load
+generator shared those cores, so the 200k+ req/s figures are a
+combined client+server ceiling, not a server-only one). Full method,
+every framework's row, variance, and caveats are in
+[BENCHMARK.md](BENCHMARK.md); the summary below does not outrun it.
+
+Method, identical for every framework: same endpoints and equivalent
+content — `GET /api/health` (30 B JSON), `GET /` (220 B HTML; the
+Next/Nuxt/SvelteKit SSR payloads are larger), `GET /api/notes`
+(100-row SQLite list, 4,493 B JSON), `POST /api/notes` (insert +
+read-back, 201) — with the same security/CORS headers. SQLite
+everywhere, WAL with `synchronous=NORMAL` set explicitly in every
+app. Load was a Go raw-socket generator, 32 keep-alive connections
+(reconnect every 90 requests), 1 s warmup + 10 s measurement per
+endpoint, 3 rounds with framework order rotated, fresh seeded DB per
+round; the table is the median round. Shapes are each framework's
+default single-process production form (Laravel is
+`php artisan serve`, the single-threaded PHP built-in server, as
+specified — production FPM/Octane is a different measurement).
+Vena ran its documented production tuning
+(`ACCESS_LOG=0 DB_READERS=2`, adaptive workers), and its POST
+additionally validates, publishes two channel messages, and
+enqueues a job; the baselines do the minimum equivalent work.
+Versions: Blood/Vena 0.0.28, Next 16.5.3, Nuxt 4.7.1,
+SvelteKit 2.70.4, Laravel 13.50.0, Django 6.1.4, FastAPI 0.170.7,
+Express 5.3.0, Fiber v3.8.0, Gin v1.13.0, Axum 0.8.9 (runtime
+versions in BENCHMARK.md).
+
+Main instabox run (median of 3 x 10 s, 32 connections; the Vena and
+Axum rows were re-measured later the same day after the list/RSS
+tuning pass, the other rows are the earlier same-day final run —
+those apps did not change). Axum was the runner-up on every
+endpoint below:
+
+| Endpoint | Vena req/s (p50/p99 ms) | Axum req/s (p50/p99 ms) |
+| --- | ---: | ---: |
+| `GET /api/health` | 222,448 (0.12/0.5) | 156,527 (0.19/0.6) |
+| `GET /` | 232,390 (0.11/0.5) | 166,529 (0.17/0.5) |
+| `GET /api/notes` | 77,697 (0.39/0.9) | 42,278 (0.73/2.5) |
+| `POST /api/notes` | 60,985 (0.28/5.2) | 47,066 (0.48/5.7) |
+| Peak RSS | 7.5 MiB | 10.5 MiB |
+| Deployable size | 2.5 MB single binary (incl. SQLite) | 3.0 MB binary |
+| Build time (instabox) | 16 s | 45 s |
+
+So in that run Vena led this set on all four endpoints, RSS, and
+deployable size. Cold start in the same table read 7 ms for Vena
+vs 6 ms for Axum, but that is `bench/run.py`'s 5 ms poll
+granularity; the tight-poll paired measurements below supersede
+it. Round-to-round spread was wide on the shared box (Vena notes
+64k/78k/87k, Axum 30k/42k/46k across rounds), Django's DB
+endpoints returned HTTP 500s under load (SQLite locking; its rps
+includes those 500s), and single-process shapes only were
+measured — cluster/multi-worker/pool variants would move several
+numbers. The separate VM table in BENCHMARK.md (shared, ~1.5 CPU
+quota) predates the list/RSS tuning pass and is kept as history,
+not as current numbers: there Axum still led notes list
+(13,995 vs 9,135 req/s) and RSS (10 vs 19 MiB).
+
+Later passes the same day were paired Vena-vs-Axum runs only (the
+full set was not re-run), on the same machine and method unless
+noted:
+
+- **Group commit (POST tail):** queued writes commit in one
+  transaction. POST p99 went from level with Axum in the main
+  table (5.2 vs 5.7 ms) to ahead in paired runs — post-only,
+  quieter box: 71,173 req/s, p99 1.67 ms vs Axum 34,194 req/s,
+  p99 9.09 ms. Paired absolutes move with box load; read them as
+  comparisons, not new table values.
+- **Cold start (spawn to first 200 on `/api/health`, tight poll,
+  interleaved spawns):** after the adaptive-worker, readiness-gate,
+  and deferred-migration-bookkeeping passes, the final (sixth)
+  pass put Vena's median below Axum's on both database shapes,
+  60 rounds per session: quiet session restart 0.85 vs 0.96 ms
+  (paired -0.12 ms, faster in 55/60 rounds) and fresh seeded
+  (100-row DB copy per spawn, migration not yet recorded) 1.39
+  vs 1.50 ms (paired -0.13 ms, faster in 50/60); a noisy session
+  measured restart 1.36 vs 1.50 ms and fresh seeded 2.75 vs
+  2.87 ms. Absolute medians move with disk-sync noise; the
+  paired interleaved comparison is the claim. An empty/absent
+  schema still migrates and seeds synchronously before health
+  answers; only the migration record for an already-present
+  schema+seed is deferred to the writer task, before any write
+  is served. Idle footprint after one health check + 1 s:
+  7 threads / ~4.9 MiB.
+
+That is the whole claim: on this machine and method, Vena was the
+fastest and lightest of this set, with the variance, shared-box,
+single-process, and paired-only caveats above attached. The docs
+site in `docs/` is Vena serving its own documentation.
 
 ## Known limits and roadmap
 

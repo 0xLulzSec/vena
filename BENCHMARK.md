@@ -134,10 +134,13 @@ Nuxt 17.9 s, Next 13.2 s, SvelteKit 12.1 s, Vena ~46 s).
 
 On instabox, after the list/RSS tuning pass, Vena leads this set
 on all four endpoints, on RSS (7.5 MiB — below Axum's 10.5 and
-Fiber/Gin's 33/39), and on deployable size (2.5 MB, no runtime),
-and is effectively tied for fastest cold start (7 ms vs Axum's
-6 ms). The endpoint that used to lose is now the widest margin:
+Fiber/Gin's 33/39), and on deployable size (2.5 MB, no runtime).
+The endpoint that used to lose is now the widest margin:
 notes list 77.7k vs Axum 42.3k rps, p50 0.39 vs 0.73 ms.
+Cold start in the main table reads 7 ms (Vena) vs 6 ms (Axum),
+but that is `bench/run.py`'s 5 ms poll granularity; the later
+tight-poll paired passes below supersede it (see the cold-start
+bullet).
 
 Vena still loses / caveats:
 
@@ -145,33 +148,37 @@ Vena still loses / caveats:
   the spread above); medians of 3 are what is reported, and a
   quieter machine would move every number. At 200k+ rps the load
   generator itself is part of the ceiling.
-- **POST p99** was only level with Axum (5.2 vs 5.7 ms) after the
-  second pass; the group-commit third pass below moves it clearly
-  ahead in paired same-session runs (p99 1.7–4.9 ms vs Axum
-  9.1–10.1 ms, box load permitting). Channel publish + job
-  enqueue are still in Vena's POST path; the baselines do less
-  work per POST.
+- **Later passes are paired Vena-vs-Axum only.** Group commit
+  (third pass) moved POST p99 from level with Axum (5.2 vs
+  5.7 ms in the main table) to ahead in paired same-session runs
+  (p99 1.7-4.9 ms vs Axum 9.1-10.1 ms, box load permitting);
+  the full set was not re-run after those passes. Channel
+  publish + job enqueue are still in Vena's POST path; the
+  baselines do less work per POST.
 - **The VM table** above is pre-tuning history: there, notes
   list and RSS still showed Axum ahead (14.0k vs 9.1k; 10 vs
   19 MiB) and VM p99 under CPU contention was poor. The tuning
   pass was not re-measured on the VM.
-- **Cold start** now beats Axum's median on a restart of an
-  already-migrated database (the fifth pass below: paired
-  interleaved medians on instabox put Vena 0.14–0.38 ms ahead of
-  Axum across sessions, faster in 57–59 of 100 paired rounds in
-  the two 100-round sessions; the 7 vs 6 ms in the table is
-  `bench/run.py`'s 5 ms poll granularity). It still loses on a
-  fresh seeded database whose migration is not yet recorded:
-  Vena runs the migration write transaction (and the WAL
-  conversion sync) before answering health, work the Axum
-  baseline simply does not do — that gap narrowed from ~1.9 ms
-  to ~0.4 ms paired median in a quiet session, but it is not
-  closed.
+- **Cold start** (tight poll, interleaved, paired): the fifth
+  pass put Vena's restart median below Axum's while a fresh
+  seeded database (migration not yet recorded) still trailed
+  (+0.40 ms paired, quiet session). The sixth pass below then
+  put Vena's median below Axum's on both shapes, 60 rounds per
+  session: quiet restart 0.85 vs 0.96 ms (paired -0.12 ms,
+  faster 55/60) and fresh seeded 1.39 vs 1.50 ms (paired
+  -0.13 ms, faster 50/60); noisy restart 1.36 vs 1.50 ms and
+  fresh seeded 2.75 vs 2.87 ms. Absolute medians move with
+  disk-sync noise; the paired comparison is the claim. An
+  empty/absent schema still migrates and seeds synchronously
+  before health answers — only the migration record for an
+  already-present schema+seed is deferred, and it commits on
+  the writer task before any write is served.
 
 So: on this machine and method Vena is now the fastest and
-lightest of this set — with the variance, POST-tail, and
-stale-VM caveats above attached. Anyone quoting "fastest
-framework" from this page without them is quoting it wrong.
+lightest of this set — with the variance, paired-only,
+stale-VM, and single-process caveats above attached. Anyone
+quoting "fastest framework" from this page without them is
+quoting it wrong.
 
 ## What the optimization pass changed (2026-12-31)
 
@@ -307,8 +314,8 @@ What changed:
 - Cold-start trims: migration fast path (already-migrated boots
   do two reads, no write transaction), pending migrations apply
   in one transaction, readers skip writer pragmas, example seed
-  check is `select id … limit 1`. Cold still trails Axum — see
-  the structural note under "Win/lose, honestly".
+  check is `select id … limit 1`. Cold still trailed Axum at
+  this pass; the fourth–sixth passes below close that gap.
 
 Workspace tests after this pass: **105/105 green** (two new:
 explicit synchronous config incl. reconnect, and 32 queued

@@ -1,6 +1,10 @@
 # Changelog
 
-## v0.4.1 — in preparation (not tagged yet)
+## v0.4.1 — 2027-01-01
+
+- Upgraded to Blood 0.0.29: workspace pin, package lock refs,
+  `queue_persist_push` IoError propagation, `.Scheduler` cap for
+  vena-http. Packages declare version `0.4.1`.
 
 Reconciles the local tree with GitHub `main` (77905ec): the three
 passes below were local-only, plus README/LICENSE/known-limits
@@ -10,6 +14,25 @@ propagation, and the `strlen` FFI symbol in vena-sqlite. Workspace
 is now 119 tests, all passing in one full workspace run
 (`blood test --timeout 120`; the docs crypto tests can exceed the
 default 30 s timeout on a loaded machine).
+
+### Cold start below Axum on both shapes (sixth pass)
+
+- Deferred migration bookkeeping (`run_actor_boot` /
+  `run_pool_with_conn_boot`): when schema and seed already exist
+  and only the migration record is missing, that commit runs on
+  the writer task before any write is served, while health and
+  WAL reads are not gated on it. Empty/absent schema still
+  migrates and seeds synchronously before the gate opens.
+  One-probe boot (`query_i64s`), `migrate_applied` /
+  `migrate_applied_seed`, DB init overlapping config/bind/App
+  construction, `synchronous` set before `journal_mode=WAL`,
+  `NOMUTEX` connections, token pools minted in one CSPRNG draw.
+- Cold start on instabox (tight poll, interleaved, 60 rounds
+  per session, paired vs Axum): quiet restart 0.85 vs 0.96 ms
+  (paired -0.12 ms, faster 55/60), quiet fresh seeded 1.39 vs
+  1.50 ms (paired -0.13 ms, faster 50/60); noisy restart 1.36
+  vs 1.50 ms, fresh seeded 2.75 vs 2.87 ms. See BENCHMARK.md
+  sixth pass.
 
 ### ASVS critical fixes
 
@@ -52,8 +75,9 @@ default 30 s timeout on a loaded machine).
 - Cold start on instabox (tight poll, interleaved): restart
   median now below Axum (quiet 40 rounds: 2.03 vs 2.19 ms;
   paired −0.25…−0.38 ms in two noisy 100-round sessions).
-  Fresh unmigrated DB still trails Axum (migration commit
-  before health; gap narrowed ~4×). Idle 7 threads / ~4.9 MiB.
+  Fresh unmigrated DB still trailed Axum at that point
+  (migration commit before health; gap narrowed ~4x) — closed
+  by the sixth pass below. Idle 7 threads / ~4.9 MiB.
   Throughput paired medians: no regression beyond noise.
   See BENCHMARK.md fifth pass.
 - 119 tests in the full workspace run noted above.
