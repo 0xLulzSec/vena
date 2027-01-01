@@ -1,6 +1,6 @@
 Package {
     name: "vena_postgres"
-    version: "0.4.0"
+    version: "0.4.1"
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
