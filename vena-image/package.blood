@@ -7,7 +7,7 @@ Package {
             c_sources: ["vendor/vena_image.c"]
             include_dirs: ["vendor"]
         }
-        linux: Link { libs: ["m"] }
+        linux: Link { libs: ["m", "dl"] }
         macos: Link { libs: ["m"] }
     }
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]

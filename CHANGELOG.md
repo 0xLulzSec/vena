@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- `vena-image`: WebP encode (own lossless VP8L encoder in the shim:
+  subtract-green, frequency-built Huffman, LZ77; quality ignored),
+  AVIF encode (own AVIF container mux around a runtime-loaded system
+  libaom AV1 bitstream, identity-matrix GBR 4:4:4, auxiliary alpha
+  item, fails closed when libaom is absent), EXIF orientation
+  (JPEG APP1 / PNG eXIf) applied before every transform with
+  display dimensions in `info()`, and a content-keyed disk variant
+  cache (`cached_variant`, `cached_img_response`, `cache_prune`)
+  that re-validates cached files before serving them. `img_response`
+  now accepts `fmt=webp|avif` and rejects unknown formats and
+  out-of-range dimensions with HTTP 400 instead of substituting
+  JPEG. Input/output caps are fail-closed (64 MiB input, 16384 px
+  per axis, 64 Mpix, 16 Mpix for WebP/AVIF encode). Corrected the
+  documented input list: stb_image does not decode WebP.
+
 ## v0.4.1 — 2027-01-01
 
 - Upgraded to Blood 0.0.29: workspace pin, package lock refs,

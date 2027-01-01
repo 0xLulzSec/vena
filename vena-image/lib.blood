@@ -6,28 +6,55 @@ namespace vena_image
 // no ImageMagick process.
 //
 //   let thumb = vena_image.thumbnail(bytes, 320, 240, .Jpeg, 82)
+//   let wide = vena_image.resize_width(bytes, 800, .Webp, 82)
 //   let info = vena_image.info(bytes)  // dimensions + format
+//
+// Output formats: PNG, JPEG, BMP (stb_image_write), WebP (own VP8L
+// lossless encoder in the shim; quality is accepted and ignored),
+// AVIF (own container mux around a system-libaom AV1 bitstream;
+// fails closed with .None when libaom is not installed).
+// EXIF orientation (JPEG APP1 / PNG eXIf) is applied before every
+// transform, and info() reports display dimensions.
 //
 // Handlers are stored functions and cannot carry the Image service,
 // so transform at upload/startup time (or in any needs { Image }
 // function) and serve the resulting bytes; img_response() builds the
-// cached Response for a /img?src=&w= style route from source bytes.
+// cached Response for a /img?src=&w= style route from source bytes,
+// and cached_variant() adds a disk variant cache keyed by content
+// hash + transform parameters.
 
 pub shareable extern service Image {
     fn info(@ptr data: [u8], len: i32, mut w: i32, mut h: i32, mut comp: i32) -> i32 = "vena_img_info"
+    fn orientation(@ptr data: [u8], len: i32) -> i32 = "vena_img_orientation"
     fn transform(@ptr data: [u8], len: i32, mode: i32, tw: i32, th: i32, quality: i32, format: i32, mut out_len: i32) -> u64 = "vena_img_transform"
     fn free(ptr: u64) = "vena_img_free"
     fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
 }
 
-pub enum Format { Png, Jpeg, Bmp }
+pub enum Format { Png, Jpeg, Bmp, Webp, Avif }
 
 pub fn Format.content_type(f: Format) -> str {
-    match f { .Png => "image/png", .Jpeg => "image/jpeg", .Bmp => "image/bmp" }
+    match f {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Bmp => "image/bmp",
+        .Webp => "image/webp",
+        .Avif => "image/avif",
+    }
 }
 
 priv fn Format.code(f: Format) -> i32 {
-    match f { .Png => 0, .Jpeg => 1, .Bmp => 2 }
+    match f { .Png => 0, .Jpeg => 1, .Bmp => 2, .Webp => 3, .Avif => 4 }
+}
+
+priv fn Format.name(f: Format) -> str {
+    match f {
+        .Png => "png",
+        .Jpeg => "jpeg",
+        .Bmp => "bmp",
+        .Webp => "webp",
+        .Avif => "avif",
+    }
 }
 
 pub struct Info {
@@ -35,6 +62,9 @@ pub struct Info {
     height: u64,
     channels: u64,
     format: str,
+    // EXIF orientation 1..8, or 0 when absent/malformed. width and
+    // height are display dimensions (already swapped for 5..8).
+    orientation: u64,
 }
 
 priv fn sniff(bytes: Vec<u8>) -> str {
@@ -42,19 +72,132 @@ priv fn sniff(bytes: Vec<u8>) -> str {
     if bytes.len() >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 { return "jpeg" }
     if bytes.len() >= 6 && bytes[0] == 71 && bytes[1] == 73 && bytes[2] == 70 { return "gif" }
     if bytes.len() >= 12 && bytes[0] == 82 && bytes[1] == 73 && bytes[8] == 87 && bytes[9] == 69 { return "webp" }
+    if bytes.len() >= 12 && bytes[4] == 102 && bytes[5] == 116 && bytes[6] == 121 && bytes[7] == 112
+        && bytes[8] == 97 && bytes[9] == 118 && bytes[10] == 105 && (bytes[11] == 102 || bytes[11] == 115) {
+        return "avif"
+    }
     if bytes.len() >= 2 && bytes[0] == 66 && bytes[1] == 77 { return "bmp" }
     "unknown"
 }
 
+// EXIF orientation 1..8, or 0 when absent/malformed. Parsing is
+// bounds-checked in the shim; malformed EXIF never fails a transform,
+// it is simply ignored.
+pub fn exif_orientation(bytes: Vec<u8>) -> u64 needs { Image } {
+    if bytes.is_empty() || bytes.len() > 67108864 { return 0 }
+    let v: i32 = Image.orientation(bytes, bytes.len().to_i32())
+    if v < 1 || v > 8 { 0 } else { v.to_u64() }
+}
+
+priv fn u32le(bytes: Vec<u8>, at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256
+        + bytes[at + 2].to_u64() * 65536 + bytes[at + 3].to_u64() * 16777216
+}
+
+priv fn u32be(bytes: Vec<u8>, at: u64) -> u64 {
+    bytes[at].to_u64() * 16777216 + bytes[at + 1].to_u64() * 65536
+        + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+}
+
+// Header-only dimensions for formats stb cannot decode (WebP, AVIF),
+// so info() and cache validation work on our own output. Every read
+// is bounds-checked; anything malformed is .None.
+priv fn header_info(bytes: Vec<u8>) -> Option<Info> {
+    let kind: str = sniff(bytes)
+    if kind == "webp" {
+        if bytes.len() < 21 { return .None }
+        let chunk: str = if bytes[12] == 86 && bytes[13] == 80 && bytes[14] == 56 && bytes[15] == 76 {
+            "vp8l"
+        } else if bytes[12] == 86 && bytes[13] == 80 && bytes[14] == 56 && bytes[15] == 88 {
+            "vp8x"
+        } else if bytes[12] == 86 && bytes[13] == 80 && bytes[14] == 56 && bytes[15] == 32 {
+            "vp8"
+        } else {
+            return .None
+        }
+        let chunk_len: u64 = u32le(bytes, 16)
+        if chunk_len > bytes.len() - 20 { return .None }
+        if chunk == "vp8l" {
+            if chunk_len < 5 || bytes[20] != 47 { return .None }
+            let bits: u64 = u32le(bytes, 21)
+            let w: u64 = (bits % 16384) + 1
+            let h: u64 = ((bits / 16384) % 16384) + 1
+            return .Some(Info { width: w, height: h, channels: 4, format: "webp", orientation: 0 })
+        }
+        if chunk == "vp8x" {
+            if chunk_len < 10 { return .None }
+            let w: u64 = bytes[24].to_u64() + bytes[25].to_u64() * 256 + bytes[26].to_u64() * 65536 + 1
+            let h: u64 = bytes[27].to_u64() + bytes[28].to_u64() * 256 + bytes[29].to_u64() * 65536 + 1
+            return .Some(Info { width: w, height: h, channels: 4, format: "webp", orientation: 0 })
+        }
+        // Lossy VP8 keyframe: 3-byte frame tag, 3-byte magic, then
+        // 14-bit width and height (2 scale bits above each).
+        if chunk_len < 10 { return .None }
+        if bytes[23] != 157 || bytes[24] != 1 || bytes[25] != 42 { return .None }
+        let w: u64 = (bytes[26].to_u64() + bytes[27].to_u64() * 256) % 16384
+        let h: u64 = (bytes[28].to_u64() + bytes[29].to_u64() * 256) % 16384
+        if w == 0 || h == 0 { return .None }
+        return .Some(Info { width: w, height: h, channels: 3, format: "webp", orientation: 0 })
+    }
+    if kind == "avif" {
+        // Walk top-level boxes to meta, then scan its bytes for the
+        // first ispe property (version/flags + width + height).
+        let pos: u64 = 0
+        let boxes: u64 = 0
+        while pos + 8 <= bytes.len() && boxes < 64 {
+            boxes += 1
+            let size: u64 = u32be(bytes, pos)
+            if size < 8 || size > bytes.len() - pos { return .None }
+            let is_meta: bool = bytes[pos + 4] == 109 && bytes[pos + 5] == 101
+                && bytes[pos + 6] == 116 && bytes[pos + 7] == 97
+            if is_meta {
+                let end: u64 = pos + size
+                let at: u64 = pos + 8
+                while at + 20 <= end {
+                    if bytes[at + 4] == 105 && bytes[at + 5] == 115
+                        && bytes[at + 6] == 112 && bytes[at + 7] == 101 {
+                        let box_size: u64 = u32be(bytes, at)
+                        if box_size == 20 && at + 20 <= end {
+                            let w: u64 = u32be(bytes, at + 12)
+                            let h: u64 = u32be(bytes, at + 16)
+                            if w == 0 || h == 0 || w > 16384 || h > 16384 { return .None }
+                            return .Some(Info { width: w, height: h, channels: 4, format: "avif", orientation: 0 })
+                        }
+                    }
+                    at += 1
+                }
+                return .None
+            }
+            pos += size
+        }
+        return .None
+    }
+    .None
+}
+
 pub fn info(bytes: Vec<u8>) -> Option<Info> needs { Image } {
+    if bytes.is_empty() || bytes.len() > 67108864 { return .None }
     let w: i32 = 0
     let h: i32 = 0
     let comp: i32 = 0
-    if Image.info(bytes, bytes.len().to_i32(), mut w, mut h, mut comp) == 0 { return .None }
-    .Some(Info { width: w.to_u64(), height: h.to_u64(), channels: comp.to_u64(), format: sniff(bytes) })
+    if Image.info(bytes.clone(), bytes.len().to_i32(), mut w, mut h, mut comp) == 0 {
+        return header_info(bytes)
+    }
+    if w < 1 || h < 1 { return .None }
+    let orientation: u64 = exif_orientation(bytes.clone())
+    let swapped: bool = orientation >= 5
+    .Some(Info {
+        width: if swapped { h.to_u64() } else { w.to_u64() },
+        height: if swapped { w.to_u64() } else { h.to_u64() },
+        channels: comp.to_u64(),
+        format: sniff(bytes),
+        orientation: orientation,
+    })
 }
 
 priv fn run(bytes: Vec<u8>, mode: i32, tw: u64, th: u64, format: Format, quality: u64) -> Option<Vec<u8>> needs { Image } {
+    if bytes.is_empty() || bytes.len() > 67108864 { return .None }
+    if tw > 16384 || th > 16384 { return .None }
     let out_len: i32 = 0
     let q: u64 = if quality == 0 { 82 } else if quality > 100 { 100 } else { quality }
     let ptr: u64 = Image.transform(bytes, bytes.len().to_i32(), mode, tw.to_i32(), th.to_i32(), q.to_i32(), format.code(), mut out_len)
@@ -99,6 +242,146 @@ pub fn variants(bytes: Vec<u8>, widths: Vec<u64>, format: Format, quality: u64) 
     out
 }
 
+priv fn transform_choice(src: Vec<u8>, w: u64, h: u64, format: Format, quality: u64) -> Option<Vec<u8>> needs { Image } {
+    if w > 0 && h > 0 {
+        thumbnail(src, w, h, format, quality)
+    } else if w > 0 {
+        resize_width(src, w, format, quality)
+    } else {
+        convert(src, format, quality)
+    }
+}
+
+// ---- Disk variant cache ----
+//
+// Variants are stored flat in `dir` as <blake3-hex>.<ext>, keyed by
+// the source bytes plus every transform parameter, so a changed
+// source or parameter can never serve a stale variant. The key is
+// hex and the extension comes from the Format enum, so no caller or
+// source input can influence the path beyond choosing `dir` itself.
+// A cached file is served only after it re-validates: magic bytes,
+// header dimensions, and the expected output size must all match;
+// anything else is regenerated and overwritten. Writes are atomic
+// (write_atomic). Cache failures never fail the transform: the
+// freshly generated bytes are returned either way. Call
+// cache_prune() to bound total size; it only ever removes files
+// whose names match the cache key pattern.
+
+priv fn cache_key(src: Vec<u8>, w: u64, h: u64, format: Format, quality: u64) -> str {
+    let material: Vec<u8> = src.clone()
+    let suffix: str = "|vena-image-v1|w=${w}|h=${h}|fmt=${format.name()}|q=${quality}"
+    for b in std.bytes.of_str(suffix) { material.push(b) }
+    std.enc.hex_str(std.hash.blake3(material))
+}
+
+priv fn cache_dir_ok(dir: str) -> bool {
+    if dir.is_empty() || dir.len() > 1024 { return false }
+    if dir.contains("..") || dir.contains("\n") { return false }
+    true
+}
+
+priv fn cached_bytes_valid(bytes: Vec<u8>, w: u64, h: u64, format: Format) -> bool needs { Image } {
+    if bytes.is_empty() || bytes.len() > 67108864 { return false }
+    if sniff(bytes.clone()) != format.name() { return false }
+    match info(bytes) {
+        .Some(meta) => {
+            if w > 0 && h > 0 { meta.width == w && meta.height == h }
+            else if w > 0 { meta.width == w }
+            else { meta.width > 0 && meta.height > 0 }
+        }
+        .None => false,
+    }
+}
+
+pub fn cached_variant(dir: str, src: Vec<u8>, width: u64, height: u64, format: Format, quality: u64) -> Option<Vec<u8>> needs { Image, std.sys.Fs } {
+    if !cache_dir_ok(dir) { return transform_choice(src, width, height, format, quality) }
+    let q: u64 = if quality == 0 { 82 } else if quality > 100 { 100 } else { quality }
+    let key: str = cache_key(src.clone(), width, height, format, q)
+    let path: str = "${dir}/${key}.${format.name()}"
+    let existing: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => [] }
+    if cached_bytes_valid(existing.clone(), width, height, format) {
+        return .Some(existing)
+    }
+    let generated: Vec<u8> = transform_choice(src, width, height, format, q) ?? return .None
+    if generated.len() <= 33554432 {
+        let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { _ => () }
+        let _ = try { std.sys.Fs.write_atomic(path, generated.clone())? } catch { _ => () }
+    }
+    .Some(generated)
+}
+
+priv fn is_cache_file_name(name: str) -> bool {
+    // 64 hex chars + '.' + extension (3..4 chars).
+    if name.len() < 68 || name.len() > 69 { return false }
+    let bytes: Vec<u8> = std.bytes.of_str(name.clone())
+    if bytes[64] != 46 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let c: u8 = bytes[i]
+        let hex: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !hex { return false }
+        i += 1
+    }
+    name.ends_with(".png") || name.ends_with(".jpeg") || name.ends_with(".bmp")
+        || name.ends_with(".webp") || name.ends_with(".avif")
+}
+
+// Remove oldest cache files until the cache is at most max_bytes.
+// Returns the number of bytes removed. Only files matching the cache
+// key pattern are ever touched.
+pub fn cache_prune(dir: str, max_bytes: u64) -> u64 needs { std.sys.Fs } {
+    if !cache_dir_ok(dir) { return 0 }
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => return 0 }
+    let names: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let modified: Vec<i64> = []
+    let total: u64 = 0
+    for entry in entries {
+        if names.len() >= 10000 { break }
+        match entry.kind {
+            .File => {
+                if is_cache_file_name(entry.name.clone()) {
+                    let stat = try { std.sys.Fs.lstat("${dir}/${entry.name}")? } catch { _ => continue }
+                    names.push(entry.name.clone())
+                    sizes.push(stat.len)
+                    modified.push(stat.modified.ns)
+                    total += stat.len
+                }
+            }
+            _ => (),
+        }
+    }
+    let removed: u64 = 0
+    while total > max_bytes && !names.is_empty() {
+        let oldest: u64 = 0
+        let i: u64 = 1
+        while i < names.len() {
+            if modified[i] < modified[oldest] { oldest = i }
+            i += 1
+        }
+        let path: str = "${dir}/${names[oldest]}"
+        let ok: bool = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+        if ok { removed += sizes[oldest] }
+        total -= sizes[oldest]
+        let kept_names: Vec<str> = []
+        let kept_sizes: Vec<u64> = []
+        let kept_modified: Vec<i64> = []
+        let j: u64 = 0
+        while j < names.len() {
+            if j != oldest {
+                kept_names.push(names[j].clone())
+                kept_sizes.push(sizes[j])
+                kept_modified.push(modified[j])
+            }
+            j += 1
+        }
+        names = kept_names
+        sizes = kept_sizes
+        modified = kept_modified
+    }
+    removed
+}
+
 priv fn query_u64(ctx: vena.Context, name: str, fallback: u64) -> u64 {
     match ctx.query(name) {
         .Some(v) => std.num.parse_u64(v) ?? fallback,
@@ -106,24 +389,48 @@ priv fn query_u64(ctx: vena.Context, name: str, fallback: u64) -> u64 {
     }
 }
 
-// Route helper for /img?w=320&h=240&fmt=jpeg&q=82 (h optional: aspect
-// kept; fmt png|jpeg|bmp). Call from any needs { Image } code path
-// that has the source bytes; response carries immutable cache headers
-// so CDNs/browsers cache each variant URL.
+priv fn parse_format(text: str) -> Option<Format> {
+    if text == "png" { .Some(.Png) }
+    else if text == "jpeg" || text == "jpg" { .Some(.Jpeg) }
+    else if text == "bmp" { .Some(.Bmp) }
+    else if text == "webp" { .Some(.Webp) }
+    else if text == "avif" { .Some(.Avif) }
+    else { .None }
+}
+
+// Route helper for /img?w=320&h=240&fmt=webp&q=82 (h optional: aspect
+// kept; fmt png|jpeg|jpg|bmp|webp|avif). Unknown formats and
+// out-of-range dimensions are rejected, never silently substituted.
+// Call from any needs { Image } code path that has the source bytes;
+// response carries immutable cache headers so CDNs/browsers cache
+// each variant URL.
 pub fn img_response(ctx: vena.Context, src: Vec<u8>) -> vena.Response needs { Image } {
     let w: u64 = query_u64(ctx, "w", 0)
     let h: u64 = query_u64(ctx, "h", 0)
     let q: u64 = query_u64(ctx, "q", 82)
-    let fmt_text: str = ctx.query("fmt") ?? "jpeg"
-    let format: Format = if fmt_text == "png" { .Png } else if fmt_text == "bmp" { .Bmp } else { .Jpeg }
-    let result: Option<Vec<u8>> = if w > 0 && h > 0 {
-        thumbnail(src, w, h, format, q)
-    } else if w > 0 {
-        resize_width(src, w, format, q)
-    } else {
-        convert(src, format, q)
+    if w > 16384 || h > 16384 {
+        return vena.Response.error(400, "image dimensions out of range")
     }
-    match result {
+    let fmt_text: str = ctx.query("fmt") ?? "jpeg"
+    let format: Format = parse_format(fmt_text) ?? return vena.Response.error(400, "unsupported image format")
+    match transform_choice(src, w, h, format, q) {
+        .Some(bytes) => vena.Response.bytes(200, format.content_type(), bytes)
+            .with_header("Cache-Control", "public, max-age=31536000, immutable"),
+        .None => vena.Response.error(415, "unsupported or corrupt image"),
+    }
+}
+
+// img_response backed by the disk variant cache in `dir`.
+pub fn cached_img_response(ctx: vena.Context, src: Vec<u8>, dir: str) -> vena.Response needs { Image, std.sys.Fs } {
+    let w: u64 = query_u64(ctx, "w", 0)
+    let h: u64 = query_u64(ctx, "h", 0)
+    let q: u64 = query_u64(ctx, "q", 82)
+    if w > 16384 || h > 16384 {
+        return vena.Response.error(400, "image dimensions out of range")
+    }
+    let fmt_text: str = ctx.query("fmt") ?? "jpeg"
+    let format: Format = parse_format(fmt_text) ?? return vena.Response.error(400, "unsupported image format")
+    match cached_variant(dir, src, w, h, format, q) {
         .Some(bytes) => vena.Response.bytes(200, format.content_type(), bytes)
             .with_header("Cache-Control", "public, max-age=31536000, immutable"),
         .None => vena.Response.error(415, "unsupported or corrupt image"),

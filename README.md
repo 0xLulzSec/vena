@@ -1177,7 +1177,9 @@ OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
   processes with dedup. **Persistent queue** —
   `queue_persist_open(path)` event log survives restarts.
 - **Images** — `vena-image` resize/thumbnail/convert/srcset
-  variants (stb, public domain) + `/img?w=&fmt=` route helper.
+  variants (stb, public domain) to PNG/JPEG/BMP/WebP/AVIF, EXIF
+  orientation applied, disk variant cache, + `/img?w=&fmt=` route
+  helper.
 - **Admin** is multi-model with guard, pagination, search, and
   422 validation; **LiveView** diffs per node id and binds forms
   and debounced inputs.
@@ -1473,9 +1475,13 @@ Known limits today:
   protocol; Postgres supports hostname DNS, `sslmode` TLS, and
   IPv6. Writes still serialize on one writer connection per actor.
 - WebSocket-over-TLS (`wss://`) is wired in `vena-tls`.
-- Image optimization (`vena-image`) outputs PNG/JPEG/BMP; there is
-  no WebP/AVIF encoding, EXIF orientation handling, or disk variant
-  cache yet. Template components are Blood functions, not a
+- Image optimization (`vena-image`) outputs PNG/JPEG/BMP/WebP/AVIF
+  with EXIF orientation and a disk variant cache, with honest
+  edges: WebP encoding is lossless-only (own VP8L encoder, quality
+  ignored), AVIF encoding needs a system libaom at runtime and
+  fails closed without it, and WebP/AVIF *decoding* is not included
+  (stb input formats only; `info()` still reads their headers).
+  Template components are Blood functions, not a
   `{{ }}` template language.
 - Admin is multi-model with guard, pagination, search, and 422
   validation; it still needs your own auth in front of it.
@@ -1500,7 +1506,9 @@ WebSocket-over-TLS, cluster HMAC auth + heartbeat/TTL presence,
 pool health-check/reconnect, IPv6 Postgres.
 
 1. Queue compaction automation.
-2. WebP/AVIF encode; EXIF orientation; disk variant cache.
+
+Done since v0.4.1: WebP (lossless VP8L) and AVIF encode, EXIF
+orientation, disk variant cache in `vena-image`.
 
 ## Contributing
 
