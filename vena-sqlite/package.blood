@@ -1,6 +1,6 @@
 Package {
     name: "vena_sqlite"
-    version: "0.4.1"
+    version: "0.4.2"
     ffi: Ffi {
         symbols: ["sqlite3_*", "memcpy", "strlen"]
         common: Link {
