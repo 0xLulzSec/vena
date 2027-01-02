@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.4.2 — 2027-01-02
+
+- Upgraded to Blood 0.0.30: workspace pin, package lock refs
+  (crypto/html/http/schedule/tls/tls.awslc/tls.io now resolve to
+  `refs/tags/v0.0.30`, commit `c28f0905`), and the
+  README/CONTRIBUTING/docs prerequisites. Packages declare
+  version `0.4.2`.
+- `vena-sqlite` native link, root-caused: the FFI declaration
+  (`c_sources: ["vendor/sqlite3.c"]`) is correct, but the
+  8.9 MB amalgamation is gitignored and not committed, so a
+  fresh clone refuses its 13 tests with "native link input is
+  missing" until `./scripts/fetch-sqlite.sh` runs once
+  (checksum-verified download). Verified from a fresh copy
+  without `sqlite3.c` on Blood 0.0.30: fetch, `blood pkg
+  update`, `blood check` ok, and `blood test --timeout 120`
+  119/119 passing (refused=0).
+- Documentation reconciled with the core package declaration:
+  `vena` caps are `Clock`/`Fs`/`Net`/`Random` (`.Random` mints
+  CSPRNG session/CSRF tokens in `auth.blood`/`security.blood`);
+  README, CONTRIBUTING, docs site, and the `vena new` scaffold
+  grant now list all four.
+
 ## v0.4.1 — 2027-01-01
 
 - Upgraded to Blood 0.0.29: workspace pin, package lock refs,
@@ -8,7 +30,7 @@
 
 Reconciles the local tree with GitHub `main` (77905ec): the three
 passes below were local-only, plus README/LICENSE/known-limits
-corrections (core caps Clock/Fs/Net, stb attribution, fetch example
+corrections (core caps Clock/Fs/Net/Random, stb attribution, fetch example
 pinned to the published `@v0.4.0`), `queue_persist_push` error
 propagation, and the `strlen` FFI symbol in vena-sqlite. Workspace
 is now 119 tests, all passing in one full workspace run
@@ -19,7 +41,7 @@ default 30 s timeout on a loaded machine).
 
 - Deferred migration bookkeeping (`run_actor_boot` /
   `run_pool_with_conn_boot`): when schema and seed already exist
-  and only the migration record is missing, that commit runs on
+  and only the migration record is absent, that commit runs on
   the writer task before any write is served, while health and
   WAL reads are not gated on it. Empty/absent schema still
   migrates and seeds synchronously before the gate opens.

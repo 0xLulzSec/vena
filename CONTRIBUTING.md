@@ -20,7 +20,7 @@ contributions, and the README's Sponsors section covers funding.
 
 ## Development setup
 
-Prerequisites: Blood 0.0.28 on your `PATH`, plus a C toolchain for
+Prerequisites: Blood 0.0.30 on your `PATH`, plus a C toolchain for
 `blood build` (the SQLite amalgamation compiles with the app).
 
 ```sh
@@ -43,7 +43,7 @@ blood map --sig 'std.sys.*'   # typed stdlib signatures
 
 | Path | What |
 |---|---|
-| `vena/` | Framework core. Zero dependencies; caps Clock/Fs/Net only. |
+| `vena/` | Framework core. Zero dependencies; caps Clock/Fs/Net/Random only. |
 | `vena-http/` | HTTP/1.1 adapter (worker pool, keep-alive, static, WS upgrade). |
 | `vena-sqlite/` | SQLite driver + DB actor; `vendor/` is the public-domain amalgamation — do not edit it. |
 | `vena-cli/` | The `vena` CLI: `new`, `gen`, `dev`, `build`. |
@@ -53,7 +53,7 @@ blood map --sig 'std.sys.*'   # typed stdlib signatures
 
 ## Design rules (read before writing code)
 
-These come from Blood 0.0.28's checker and are proven, not
+These come from Blood 0.0.30's checker and are proven, not
 preferences. Fighting them wastes your time; designing with them is
 the framework's whole architecture.
 

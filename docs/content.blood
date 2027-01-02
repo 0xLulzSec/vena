@@ -25,7 +25,7 @@ pub fn pages() -> Vec<Page> {
 <p class="lede">Vena is a full-stack framework in pure Blood. Pages, APIs, data, auth, realtime, and the server compile into one native executable—no Node, PHP, or Python runtime.</p>
 <h2>Prerequisites</h2>
 <ul>
-<li>Blood <code>0.0.28</code> on your <code>PATH</code>. Blood is pre-alpha upstream, so expect API movement.</li>
+<li>Blood <code>0.0.30</code> on your <code>PATH</code>. Blood is pre-alpha upstream, so expect API movement.</li>
 <li>A C compiler toolchain for <code>blood build</code>, especially when an app uses the vendored SQLite amalgamation.</li>
 </ul>
 <h2>Run the example</h2>
@@ -499,10 +499,10 @@ vena_image.variants(bytes, [320, 640, 1280], .Jpeg, 82)</code></pre>
 PORT=3000 DB_PATH=/data/app.db ./dist/app</code></pre>
 <p>Static assets are served by the app itself. The SQLite file plus its <code>-wal</code> and <code>-shm</code> companions are state; back them up like any database file, preferably with SQLite-aware snapshots.</p>
 <h2>Fetch Vena as a package</h2>
-<pre><code>blood pkg add github:0xLulzSec/vena@v0.4.0 --path vena --name vena --caps Clock,Fs,Net --allow-ffi
+<pre><code>blood pkg add github:0xLulzSec/vena@v0.4.0 --path vena --name vena --caps Clock,Fs,Net,Random --allow-ffi
 blood pkg add github:0xLulzSec/vena@v0.4.0 --path vena-http --name vena_http \
-  --caps Clock,Env,Fs,Net,Scheduler,Stdio --allow-ffi</code></pre>
-<p>Capability grants are explicit. Core <code>vena</code> needs Clock, Fs, and Net for cluster sockets and persistent queue files; adapters ask only for what they use.</p>
+  --caps Clock,Env,Fs,Net,Random,Scheduler,Stdio --allow-ffi</code></pre>
+<p>Capability grants are explicit. Core <code>vena</code> needs Clock, Fs, Net, and Random for cluster sockets, persistent queue files, and CSPRNG session/CSRF tokens; adapters ask only for what they use.</p>
 <h2>TLS shape</h2>
 <ul>
 <li><strong>Reverse proxy</strong> — the conservative production shape while Blood TLS is pre-alpha and unaudited.</li>

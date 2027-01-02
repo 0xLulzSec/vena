@@ -18,7 +18,7 @@ of your mistakes at compile time.
 > **Status: active development project — contributors and sponsors welcome.**
 > Vena is being built in the open, phase by phase, and every feature
 > below is verified by tests or live checks before it is claimed here.
-> Blood 0.0.29 (pre-alpha upstream). Workspace tests: **119 tests**
+> Blood 0.0.30 (pre-alpha upstream). Workspace tests: **119 tests**
 > (`./scripts/fetch-sqlite.sh` once, then `blood test`; the
 > docs crypto tests may need a longer `--timeout` on a loaded
 > machine). The bundled
@@ -97,7 +97,8 @@ Vena's bet is that Blood removes the trade-off:
    context; the framework releases them after each request.
 3. **Capability security.** Every Blood package declares what it may
    touch (`caps: [.Net, .Fs, ...]`). The Vena core declares only
-   `Clock`/`Fs`/`Net` (cluster sockets, queue files). The HTTP
+   `Clock`/`Fs`/`Net`/`Random` (cluster sockets, queue files,
+   CSPRNG session/CSRF tokens). The HTTP
    adapter and SQLite driver ask for exactly
    what they use, and your app grants it explicitly.
 4. **Compile-time everything.** Routes, JSON schemas, validation
@@ -187,7 +188,7 @@ WebSocket client checks against the example app):
 
 ### Prerequisites
 
-- Blood 0.0.29 (`blood` on your `PATH`). Vena is developed and tested
+- Blood 0.0.30 (`blood` on your `PATH`). Vena is developed and tested
   against this version; Blood is pre-alpha, so expect API movement
   upstream.
 - A C compiler toolchain for `blood build` (Blood links native code;
@@ -1209,7 +1210,8 @@ Consequences that turned out to be features:
   code, natural backpressure via the bounded channel.
 - **Transport-agnostic core.** `App.handle(Request) -> Response` has
   no socket or FFI dependency; the core package declares only
-  `Clock`/`Fs`/`Net` (cluster sockets, queue files). Adapters
+  `Clock`/`Fs`/`Net`/`Random` (cluster sockets, queue files,
+  CSPRNG session/CSRF tokens). Adapters
   (HTTP/1.1, HTTP/2, TLS, test clients, prerenderers) are thin.
 - **Explicit everything.** No globals, no reflection, no runtime
   route discovery. If it is not registered, it does not exist; if it
@@ -1221,7 +1223,7 @@ Package boundaries:
 vena          core: router, pages, middleware, validation, OpenAPI,
               auth/sessions, queues, SSE/WebSocket codec, data layer
               (schema/migrations/query builder/in-memory driver).
-              Zero dependencies; caps: Clock/Fs/Net only.
+              Zero dependencies; caps: Clock/Fs/Net/Random only.
 vena-http     HTTP/1.1 adapter: worker pool, keep-alive, static
               assets, WebSocket upgrade loop. Pure Blood on std sockets.
 vena-http2    HTTP/2 adapter: h2c + HTTPS ALPN, streaming SSE.
@@ -1334,7 +1336,8 @@ apps without `vena-sqlite` are ~0.5 MB.
   are confined to the configured directory/prefix.
 - **Sessions** are server-side with HttpOnly, SameSite=Lax cookies;
   tokens are keyed digests, never sequential ids.
-- **Capability grants** are explicit per package; the core needs none.
+- **Capability grants** are explicit per package; the core declares
+  only `Clock`/`Fs`/`Net`/`Random`.
 - **Request caps**: 1 MiB body/head buffer, bounded connection queue,
   100 requests per keep-alive connection.
 - **Honest caveats**: Blood and its crypto are pre-alpha and unaudited;
