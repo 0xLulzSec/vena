@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.30
+        run: |
+          set -euo pipefail
+          asset=blood-0.0.30-linux-x86_64.tar.gz
+          url="https://github.com/anomalyco/blood/releases/download/v0.0.30/$asset"
+          curl -fsSL "$url" -o "/tmp/$asset"
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/$asset" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "/tmp/$asset" -C "$HOME/.local/bin" --strip-components=1 blood
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Fetch SQLite
+        run: ./scripts/fetch-sqlite.sh
+      - name: Test
+        run: blood test
