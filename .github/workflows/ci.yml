@@ -27,4 +27,4 @@ jobs:
       - name: Fetch SQLite
         run: ./scripts/fetch-sqlite.sh
       - name: Test
-        run: blood test
+        run: blood test --timeout 120
