@@ -66,5 +66,10 @@ A plain-JS demo page lives in `clients/demo/index.html`.
 Postgres/Redis drivers, GraphQL, gRPC, OAuth/SSO shared auth, and
 WASM islands for embedding React/Vue components inside Vena SSR are on
 the roadmap — see Known limits in the README. Adapters above are thin
-by design; framework-specific packages will be published once the
-client API stabilizes.
+by design and ship inside the publishable `@vena/client` npm package
+as subpath exports (`@vena/client/adapters/next`, `.../react`,
+`.../vue`, `.../svelte`, `.../angular`), with each framework as an
+optional, bounded peer dependency; the package version is pinned to
+the framework version and every shipped file is SHA-256-pinned in
+`clients/package-manifest.json` (verified fail-closed by
+`scripts/npm-adapter.mjs`).

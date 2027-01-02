@@ -2,9 +2,9 @@ namespace vena
 
 // Persistent queue: an append-only JSON-lines event log on disk.
 // Every push/pop/fail through the queue_persist_* API appends one
-// event before/while mutating the in-memory store, so reopening the
-// file replays the queue exactly — pending jobs, run_at delays,
-// attempt counts, and dead letters all survive a restart.
+// event while mutating the in-memory store, so reopening the file
+// replays the queue exactly — pending jobs, run_at delays, attempt
+// counts, and dead letters all survive a restart.
 //
 //   let q = queue_persist_open("jobs.log")?   // replays if present
 //   queue_persist_push_at(q, "jobs.log", "send-email", payload, run_at, 3)?
@@ -12,13 +12,39 @@ namespace vena
 //   queue_persist_fail(q, "jobs.log", job, vena.unix_now(), 10)?
 //   queue_persist_compact(q, "jobs.log")?     // snapshot, truncate log
 //
+// Compaction is automatic: before an append (and on open) the log is
+// rewritten as a snapshot whenever it holds at least
+// QUEUE_COMPACT_MIN_EVENTS events and more than ~4x the live
+// (pending + dead) jobs, or grows past 1 MiB of mostly history.
+// queue_persist_maybe_compact exposes the same check explicitly and
+// queue_compact_due is the pure predicate. Manual compact still works.
+//
+// Everything is bounded and fail-closed. The log file, event count,
+// job name/payload, run_at, attempts, and ids all have hard ceilings
+// (QUEUE_LOG_MAX_*, QUEUE_JOB_*_MAX, QUEUE_RUN_AT_MAX,
+// QUEUE_ATTEMPTS_MAX, QUEUE_ID_MAX): a viral MAX value in the log
+// rejects the whole open with IoError .Invalid instead of wrapping,
+// overflowing, or bricking replay — nothing is silently skipped,
+// because a skipped event is a silently lost job. A malformed line,
+// unknown kind, mid-log snapshot, duplicate push, pop of a job that
+// is not pending, fail of a never-issued id, blank line, or a file
+// without its trailing newline all reject the open the same way.
+// Appends never truncate on a read error: an unreadable existing log
+// fails the operation before any in-memory mutation, and an append
+// failure after mutation rolls the mutation back.
+//
 // Semantics: at-least-once. A job popped but not finished before a
 // crash is gone from the log's pending set only if its pop event was
 // appended — workers that need redelivery should queue_persist_fail
 // on error and treat pop as claim. Appends rewrite the file
 // atomically (read + write_atomic) rather than O_APPEND, which keeps
-// the log crash-consistent at the cost of O(file) per event; compact
-// periodically. Single-writer: one process owns the file.
+// the log crash-consistent at the cost of O(file) per event; the
+// automatic compaction above keeps that file small. Single-writer:
+// one process owns the file, and one store is paired with one path.
+
+pub const QUEUE_LOG_MAX_BYTES: u64 = 16777216
+pub const QUEUE_LOG_MAX_EVENTS: u64 = 100000
+pub const QUEUE_COMPACT_MIN_EVENTS: u64 = 256
 
 @derive(std.Json)
 pub struct QueueEvent {
@@ -32,6 +58,22 @@ pub struct QueueEvent {
     dead: bool,
 }
 
+// Pure compaction predicate: due when the log is at a hard ceiling,
+// or holds enough history that a snapshot would shrink it ~4x.
+// Division forms keep viral MAX inputs from overflowing.
+pub fn queue_compact_due(events: u64, live: u64, bytes: u64) -> bool {
+    if events >= QUEUE_LOG_MAX_EVENTS || bytes >= QUEUE_LOG_MAX_BYTES {
+        return true
+    }
+    if events < QUEUE_COMPACT_MIN_EVENTS && bytes < 1048576 {
+        return false
+    }
+    if events > 64 && (events - 64) / 4 > live {
+        return true
+    }
+    bytes >= 1048576 && live < QUEUE_CAPACITY_MAX && bytes > (live + 16) * 8192
+}
+
 priv fn queue_event_line(kind: str, job: Job, dead: bool) -> str {
     std.json.encode<QueueEvent>(QueueEvent {
         kind: kind.clone(), id: job.id, name: job.name.clone(), payload: job.payload.clone(),
@@ -39,57 +81,250 @@ priv fn queue_event_line(kind: str, job: Job, dead: bool) -> str {
     })
 }
 
-priv fn queue_log_append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let existing: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+// Read the whole log, fail-closed: missing file is an empty log, but
+// an existing unreadable/oversized/non-UTF-8 file is an error, never
+// an empty log (treating it as empty would truncate real jobs).
+priv fn queue_log_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    let meta = std.sys.Fs.stat(path)?
+    if meta.len > QUEUE_LOG_MAX_BYTES {
+        fail std.sys.io(.Invalid, path.clone())
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ =>
+        fail std.sys.io(.Invalid, path.clone())
+    }
+    if text.len() > QUEUE_LOG_MAX_BYTES {
+        fail std.sys.io(.Invalid, path.clone())
+    }
+    text
+}
+
+priv fn queue_log_event_count(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let lines: Vec<str> = text.split("\n")
+    if text.ends_with("\n") { lines.len() - 1 } else { lines.len() }
+}
+
+priv fn queue_live_len(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> u64 {
+    std.sync.Shared.with_mutex(queue, { mut store => store.jobs.len() + store.dead.len() })
+}
+
+// Append one event to already-read log text. Refuses (without
+// writing) when the result would pass a hard ceiling.
+priv fn queue_log_append_text(path: str, existing: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if existing.len() + line.len() + 1 > QUEUE_LOG_MAX_BYTES
+        || queue_log_event_count(existing) + 1 > QUEUE_LOG_MAX_EVENTS {
+        fail std.sys.io(.Invalid, path.clone())
+    }
     std.sys.Fs.write_atomic(path, std.bytes.of_str("${existing}${line}\n"))?
 }
 
-// Open (or create) a persistent queue: replay the event log into a
-// fresh store. A missing file is an empty queue.
-pub fn queue_persist_open(path: str) -> std.sync.Shared<std.sync.Mutex<QueueStore>> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let queue = queue_open()
-    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
-    if text.is_empty() { return queue }
+// Preflight before mutating anything: read the log, auto-compact it
+// when due (or when the incoming event would not fit), and return
+// the text the append should extend. Fails before any mutation when
+// the log is unreadable or still full after compaction.
+priv fn queue_log_preflight(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, incoming: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = queue_log_read(path)?
+    let events: u64 = queue_log_event_count(text)
+    let live: u64 = queue_live_len(queue)
+    let fits: bool = text.len() + incoming <= QUEUE_LOG_MAX_BYTES && events + 1 <= QUEUE_LOG_MAX_EVENTS
+    if fits && !queue_compact_due(events, live, text.len()) {
+        return text
+    }
+    queue_persist_compact(queue, path)?
+    let compacted: str = queue_log_read(path)?
+    if compacted.len() + incoming > QUEUE_LOG_MAX_BYTES
+        || queue_log_event_count(compacted) + 1 > QUEUE_LOG_MAX_EVENTS {
+        fail std.sys.io(.Invalid, path.clone())
+    }
+    compacted
+}
+
+// Explicit automation hook: compact when due, report whether it ran.
+pub fn queue_persist_maybe_compact(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = queue_log_read(path)?
+    if !queue_compact_due(queue_log_event_count(text), queue_live_len(queue), text.len()) {
+        return false
+    }
+    queue_persist_compact(queue, path)?
+    true
+}
+
+priv fn queue_remove_by_id(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, id: u64) {
     std.sync.Shared.with_mutex(queue, { mut store =>
-        for line in text.split("\n") {
-            if line.is_empty() { continue }
-            let event = try { std.json.decode<QueueEvent>(line)? } catch { _ => continue }
-            if event.id >= store.next_id { store.next_id = event.id + 1 }
-            if event.kind == "push" || event.kind == "fail" {
-                let kept: Vec<Job> = []
-                for job in store.jobs {
-                    if job.id != event.id { kept.push(job.clone()) }
-                }
-                store.jobs = kept
-                let job = Job { name: event.name.clone(), payload: event.payload.clone(), id: event.id, run_at: event.run_at, attempts: event.attempts, max_attempts: event.max_attempts }
-                if event.dead {
-                    store.dead.push(job)
-                } else {
-                    store.jobs.push(job)
-                }
-            }
-            if event.kind == "pop" {
-                let kept: Vec<Job> = []
-                for job in store.jobs {
-                    if job.id != event.id { kept.push(job.clone()) }
-                }
-                store.jobs = kept
-                store.done += 1
-            }
-            if event.kind == "snapshot" {
-                store.jobs = []
-                store.dead = []
-                store.done = event.attempts
-                store.next_id = event.id
-            }
+        let kept_jobs: Vec<Job> = []
+        for job in store.jobs {
+            if job.id != id { kept_jobs.push(job.clone()) }
         }
+        store.jobs = kept_jobs
+        let kept_dead: Vec<Job> = []
+        for job in store.dead {
+            if job.id != id { kept_dead.push(job.clone()) }
+        }
+        store.dead = kept_dead
     })
+}
+
+priv fn queue_id_present(jobs: Vec<Job>, dead: Vec<Job>, id: u64) -> bool {
+    for job in jobs {
+        if job.id == id { return true }
+    }
+    for job in dead {
+        if job.id == id { return true }
+    }
+    false
+}
+
+// Open (or create) a persistent queue: replay the event log into a
+// fresh store. A missing file is an empty queue. Any malformed or
+// out-of-bounds event rejects the whole open (fail-closed). When the
+// replayed log is mostly history it is compacted before returning,
+// so a long-lived queue self-maintains across restarts.
+pub fn queue_persist_open(path: str) -> std.sync.Shared<std.sync.Mutex<QueueStore>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    queue_persist_open_with_capacity(path, 10000)?
+}
+
+pub fn queue_persist_open_with_capacity(path: str, capacity: u64) -> std.sync.Shared<std.sync.Mutex<QueueStore>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = queue_log_read(path)?
+    if text.is_empty() { return queue_open_with_capacity(capacity) }
+    if !text.ends_with("\n") {
+        fail std.sys.io(.Invalid, path.clone())
+    }
+    let lines: Vec<str> = text.split("\n")
+    let events: u64 = lines.len() - 1
+    if events > QUEUE_LOG_MAX_EVENTS {
+        fail std.sys.io(.Invalid, path.clone())
+    }
+    // Per-list replay bound: the capacity this queue was opened with
+    // (unbounded 0 still replays at most QUEUE_CAPACITY_MAX per list).
+    let bounded_capacity: u64 = if capacity > QUEUE_CAPACITY_MAX { QUEUE_CAPACITY_MAX } else { capacity }
+    let bound: u64 = if bounded_capacity == 0 { QUEUE_CAPACITY_MAX } else { bounded_capacity }
+    let jobs: Vec<Job> = []
+    let dead: Vec<Job> = []
+    let done: u64 = 0
+    let next_id: u64 = 1
+    let snapshot_load: bool = false
+    let i: u64 = 0
+    while i < events {
+        let line: str = lines[i]
+        if line.is_empty() {
+            fail std.sys.io(.Invalid, path.clone())
+        }
+        let event = try { std.json.decode<QueueEvent>(line)? } catch { _ =>
+            fail std.sys.io(.Invalid, path.clone())
+        }
+        if event.kind == "snapshot" {
+            // Only the first line may reset state; a snapshot later
+            // would silently wipe every job before it.
+            if i != 0 || event.id < 1 || event.id > QUEUE_ID_MAX
+                || !event.name.is_empty() || !event.payload.is_empty()
+                || event.run_at != 0 || event.max_attempts != 0 || event.dead
+                || event.attempts > QUEUE_ID_MAX {
+                fail std.sys.io(.Invalid, path.clone())
+            }
+            next_id = event.id
+            done = event.attempts
+            snapshot_load = true
+        } else if event.kind == "push" || event.kind == "fail" {
+            if event.id < 1 || event.id >= QUEUE_ID_MAX
+                || !queue_job_within_bounds(event.name, event.payload, event.run_at, event.max_attempts)
+                || event.attempts > QUEUE_ATTEMPTS_MAX
+                || queue_id_present(jobs, dead, event.id) {
+                fail std.sys.io(.Invalid, path.clone())
+            }
+            if event.dead {
+                if event.attempts < 1 {
+                    fail std.sys.io(.Invalid, path.clone())
+                }
+            } else if event.max_attempts > 0 && event.attempts >= event.max_attempts {
+                fail std.sys.io(.Invalid, path.clone())
+            }
+            if event.kind == "push" {
+                if snapshot_load && event.id < next_id {
+                    // Snapshot job: attempts/run_at preserved as-is.
+                } else {
+                    // Fresh push ids are issued monotonically; a reused
+                    // or backwards id is forged history.
+                    if event.id < next_id || event.attempts != 0 || event.dead {
+                        fail std.sys.io(.Invalid, path.clone())
+                    }
+                    snapshot_load = false
+                    next_id = event.id + 1
+                }
+            } else {
+                // Fail requeues a previously issued, currently
+                // not-stored job (it was popped). Never-issued ids
+                // and duplicate fails are rejected above/by bound.
+                if event.id >= next_id || event.attempts < 1 {
+                    fail std.sys.io(.Invalid, path.clone())
+                }
+                snapshot_load = false
+            }
+            let job = Job { name: event.name.clone(), payload: event.payload.clone(), id: event.id, run_at: event.run_at, attempts: event.attempts, max_attempts: event.max_attempts }
+            if event.dead {
+                if dead.len() >= bound { fail std.sys.io(.Invalid, path.clone()) }
+                dead.push(job)
+            } else {
+                if jobs.len() >= bound { fail std.sys.io(.Invalid, path.clone()) }
+                jobs.push(job)
+            }
+        } else if event.kind == "pop" {
+            if event.id < 1 || event.id >= next_id || event.dead
+                || !queue_job_within_bounds(event.name, event.payload, event.run_at, event.max_attempts)
+                || event.attempts > QUEUE_ATTEMPTS_MAX {
+                fail std.sys.io(.Invalid, path.clone())
+            }
+            snapshot_load = false
+            let kept: Vec<Job> = []
+            let found: bool = false
+            for job in jobs {
+                if job.id == event.id { found = true } else { kept.push(job.clone()) }
+            }
+            if !found {
+                fail std.sys.io(.Invalid, path.clone())
+            }
+            jobs = kept
+            if done < QUEUE_ID_MAX { done += 1 }
+        } else {
+            fail std.sys.io(.Invalid, path.clone())
+        }
+        i += 1
+    }
+    let queue = queue_open_with_capacity(capacity)
+    std.sync.Shared.with_mutex(queue, { mut store =>
+        store.jobs = jobs.clone()
+        store.dead = dead.clone()
+        store.done = done
+        store.next_id = next_id
+    })
+    // Self-maintain on open: a log that is mostly history shrinks to
+    // a snapshot now instead of growing until the hard ceiling.
+    if queue_compact_due(events, jobs.len() + dead.len(), text.len()) {
+        let compacted: bool = try { queue_persist_compact(queue, path)?; true } catch { _ => false }
+        if !compacted {
+            std.sync.Shared.release_mutex(move queue)
+            fail std.sys.io(.Invalid, path.clone())
+        }
+    }
     queue
 }
 
 pub fn queue_persist_push_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, name: str, payload: str, run_at: u64, max_attempts: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !queue_job_within_bounds(name, payload, run_at, max_attempts) {
+        fail std.sys.io(.Invalid, path.clone())
+    }
+    // JSON escaping expands at most 6x; reserve for the worst line.
+    let existing: str = queue_log_preflight(queue, path, (name.len() + payload.len()) * 6 + 512)?
     let id: u64 = queue_push_at(queue, name, payload, run_at, max_attempts)
-    queue_log_append(path, queue_event_line("push", Job { name: name.clone(), payload: payload.clone(), id, run_at, attempts: 0, max_attempts }, false))?
+    if id == 0 { return 0 }
+    let line: str = queue_event_line("push", Job { name: name.clone(), payload: payload.clone(), id, run_at, attempts: 0, max_attempts }, false)
+    let appended: bool = try { queue_log_append_text(path, existing, line)?; true } catch { _ => false }
+    if !appended {
+        // Roll back: a job that is not in the log must not live only
+        // in memory and vanish on restart.
+        queue_remove_by_id(queue, id)
+        fail std.sys.io(.Invalid, path.clone())
+    }
     id
 }
 
@@ -99,13 +334,28 @@ pub fn queue_persist_push(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, pa
 
 // Pop + record the claim. The pop event is appended after the job is
 // chosen; a crash between the two redelivers the job (at-least-once).
+// An append failure puts the job back instead of losing it.
 pub fn queue_persist_pop_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, now: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing: str = queue_log_preflight(queue, path, 512)?
     let job = queue_pop_at(queue, now) ?? return .None
-    queue_log_append(path, queue_event_line("pop", job, false))?
+    let appended: bool = try { queue_log_append_text(path, existing, queue_event_line("pop", job, false))?; true } catch { _ => false }
+    if !appended {
+        std.sync.Shared.with_mutex(queue, { mut store =>
+            store.jobs.push(job.clone())
+            if store.done > 0 { store.done -= 1 }
+        })
+        fail std.sys.io(.Invalid, path.clone())
+    }
     .Some(job)
 }
 
 pub fn queue_persist_fail(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str, job: Job, now: u64, base_backoff: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if job.id < 1 || job.id >= QUEUE_ID_MAX
+        || !queue_job_within_bounds(job.name, job.payload, 0, job.max_attempts)
+        || job.attempts > QUEUE_ATTEMPTS_MAX {
+        fail std.sys.io(.Invalid, path.clone())
+    }
+    let existing: str = queue_log_preflight(queue, path, (job.name.len() + job.payload.len()) * 6 + 512)?
     let requeued: bool = queue_fail(queue, job, now, base_backoff)
     // Re-read the stored copy so the log carries final attempts/run_at.
     let stored: Option<Job> = std.sync.Shared.with_mutex(queue, { mut store =>
@@ -119,24 +369,50 @@ pub fn queue_persist_fail(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, pa
         found
     })
     if stored is .Some(final_job) {
-        queue_log_append(path, queue_event_line("fail", final_job, !requeued))?
+        let line: str = queue_event_line("fail", final_job, !requeued)
+        let appended: bool = try { queue_log_append_text(path, existing, line)?; true } catch { _ => false }
+        if !appended {
+            // Roll back to the popped state the caller still holds.
+            queue_remove_by_id(queue, job.id)
+            fail std.sys.io(.Invalid, path.clone())
+        }
     }
     requeued
 }
 
 // Rewrite the log as a snapshot of current state (pending + dead),
 // dropping history. Safe to call while the queue is in use by this
-// process; the write is atomic.
+// process; the write is atomic. Refuses (leaving the log untouched)
+// when the snapshot itself would pass a hard ceiling or a stored job
+// is out of bounds.
 pub fn queue_persist_compact(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text: str = std.sync.Shared.with_mutex(queue, { mut store =>
+    let snapshot: Option<str> = std.sync.Shared.with_mutex(queue, { mut store =>
+        if store.jobs.len() + store.dead.len() + 1 > QUEUE_LOG_MAX_EVENTS
+            || store.next_id < 1 || store.next_id > QUEUE_ID_MAX
+            || store.done > QUEUE_ID_MAX {
+            return .None
+        }
         let out: str = "${queue_event_line("snapshot", Job { name: "", payload: "", id: store.next_id, run_at: 0, attempts: store.done, max_attempts: 0 }, false)}\n"
         for job in store.jobs {
+            if job.id < 1 || job.id >= store.next_id
+                || !queue_job_within_bounds(job.name, job.payload, job.run_at, job.max_attempts)
+                || job.attempts > QUEUE_ATTEMPTS_MAX
+                || (job.max_attempts > 0 && job.attempts >= job.max_attempts) {
+                return .None
+            }
             out.push("${queue_event_line("push", job, false)}\n")
         }
         for job in store.dead {
+            if job.id < 1 || job.id >= store.next_id
+                || !queue_job_within_bounds(job.name, job.payload, job.run_at, job.max_attempts)
+                || job.attempts < 1 || job.attempts > QUEUE_ATTEMPTS_MAX {
+                return .None
+            }
             out.push("${queue_event_line("push", job, true)}\n")
         }
-        out.clone()
+        if out.len() > QUEUE_LOG_MAX_BYTES { return .None }
+        .Some(out.clone())
     })
+    let text: str = snapshot ?? fail std.sys.io(.Invalid, path.clone())
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
 }

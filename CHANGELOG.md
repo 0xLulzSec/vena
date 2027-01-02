@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Queue compaction automation: the persistent queue event log now
+  compacts itself before appends and on open (256+ events and >~4x
+  live jobs, or >1 MiB of mostly history; `queue_persist_maybe_compact`
+  / `queue_compact_due` expose the check). Replay and appends are
+  bounded and fail-closed — malformed/forged/out-of-bounds events
+  (duplicate push, pop of non-pending, mid-log snapshot, viral MAX
+  id/`run_at`/attempts) reject the open instead of silently dropping
+  jobs, append failures roll back in-memory state, and queue
+  capacity/name/payload/`run_at`/attempts/ids are hard-capped with
+  saturating backoff.
+- `@vena/client` is a publishable npm package: adapters are subpath
+  exports with optional bounded peer dependencies, version pinned to
+  the framework, zero dependencies, no lifecycle scripts, and every
+  shipped file SHA-256-pinned in `clients/package-manifest.json`.
+  `scripts/npm-adapter.mjs` verifies fail-closed (checksum drift,
+  stray files, unpinned peers, traversal) and packs a deterministic
+  tarball. Client/proxy URL handling rejects traversal and embedded
+  credentials; the OpenAPI client generator rejects code-injection
+  specs. CI verifies pins, checksums, and adversarial tests.
+
 - `vena-image`: WebP encode (own lossless VP8L encoder in the shim:
   subtract-green, frequency-built Huffman, LZ77; quality ignored),
   AVIF encode (own AVIF container mux around a runtime-loaded system

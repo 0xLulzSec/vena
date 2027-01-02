@@ -1,0 +1,51 @@
+{
+  "name": "@vena/client",
+  "version": "0.4.1",
+  "description": "Zero-dependency JS/TS client and framework adapters for Vena (full-stack framework in pure Blood)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./js/index.js",
+  "types": "./js/index.d.ts",
+  "exports": {
+    ".": { "types": "./js/index.d.ts", "import": "./js/index.js" },
+    "./live": { "import": "./js/live.js" },
+    "./island": { "import": "./js/island.js" },
+    "./adapters/next": { "import": "./adapters/next.js" },
+    "./adapters/react": { "import": "./adapters/react.js" },
+    "./adapters/vue": { "import": "./adapters/vue.js" },
+    "./adapters/svelte": { "import": "./adapters/svelte.js" },
+    "./adapters/angular": { "types": "./adapters/angular.ts", "import": "./adapters/angular.ts" },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "js/index.js",
+    "js/index.d.ts",
+    "js/live.js",
+    "js/island.js",
+    "adapters/next.js",
+    "adapters/react.js",
+    "adapters/vue.js",
+    "adapters/svelte.js",
+    "adapters/angular.ts",
+    "package-manifest.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": { "node": ">=18" },
+  "peerDependencies": {
+    "@angular/core": ">=17.0.0 <21.0.0",
+    "react": ">=18.0.0 <20.0.0",
+    "rxjs": ">=7.0.0 <8.0.0",
+    "svelte": ">=4.0.0 <6.0.0",
+    "vue": ">=3.0.0 <4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@angular/core": { "optional": true },
+    "react": { "optional": true },
+    "rxjs": { "optional": true },
+    "svelte": { "optional": true },
+    "vue": { "optional": true }
+  },
+  "publishConfig": { "access": "public", "provenance": true }
+}

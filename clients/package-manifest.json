@@ -1,0 +1,18 @@
+{
+  "name": "@vena/client",
+  "version": "0.4.1",
+  "algorithm": "sha256",
+  "files": {
+    "LICENSE": "5a692560896976030c1c19ee89be4487977ee0aae816a1769f148d2684e104f0",
+    "README.md": "c1729a9a2b7db5e84969a542fcf6fd9dcda32dc2a38046bf66a8c2488bbe2002",
+    "adapters/angular.ts": "a90508c721bbe3cb4a8e62b01e3806021159ec743a964ea7ba573b01dd336f1e",
+    "adapters/next.js": "162ad6e06498038c65097067da4870bbe3404f3757636b767c0ab1fb60c67e42",
+    "adapters/react.js": "f3a6eca925de6e7ebce1030c150f4dbd6c9f312d62268a1b0717f17732507046",
+    "adapters/svelte.js": "bcf5a06eb4a0a14d4b8c0b003ec3ab0f35c5401d917d1fd0e740f9229c934bbc",
+    "adapters/vue.js": "4838e555797b697cda0b71191abe3b2ee8a40f76d7b5e4a1c08354b981a8e2b1",
+    "js/index.d.ts": "34b715a2294021db47c03bda4ae6e8b7887b670717917f469795ea80f0500295",
+    "js/index.js": "078201f81fd5de3fa6bb1e9f27ec1f03ec5d0afe21ea62c90650b003cae77ad6",
+    "js/island.js": "ec6f58e8a747b8abcd3debb43ce3fa2ac135266d1e814ed066686f5dd62b6a5f",
+    "js/live.js": "e49e93addf395e5fe8ed1f91829c5a95b70f81bf8181cbf100e32783d834bcaa"
+  }
+}

@@ -917,7 +917,22 @@ Run a worker loop in `main` (a fork that pops and processes), exactly
 like the DB actor. The store is bounded (10,000 jobs by default,
 `queue_open_with_capacity(n)`, 0 = unbounded): pushes past capacity
 are rejected (`false` / id 0) instead of growing memory without
-limit when no worker drains the queue.
+limit when no worker drains the queue. Name (256 B), payload
+(64 KiB), `run_at`, attempt counts, and job ids are likewise hard
+capped, so viral MAX values saturate or reject instead of
+overflowing.
+
+The persistent queue (`queue_persist_open(path)`) replays an
+append-only JSON-lines event log and **compacts it automatically**:
+before an append and on open, a log holding at least 256 events and
+more than ~4x the live jobs (or over 1 MiB of mostly history) is
+rewritten as a snapshot, so it cannot grow forever
+(`queue_persist_maybe_compact` / `queue_compact_due` expose the
+check; `queue_persist_compact` remains for manual use). Replay is
+fail-closed — a malformed, forged, or out-of-bounds event (duplicate
+push, pop of a non-pending job, mid-log snapshot, viral MAX id or
+`run_at`) rejects the whole open instead of silently dropping jobs,
+and an append failure rolls the in-memory mutation back.
 
 ## Realtime: SSE and WebSockets
 
@@ -1104,10 +1119,16 @@ routes produced by `vena gen`, served by `vena dev`, and compiled by
 ## Working with other frameworks
 
 Vena is built to work with the stack you already have. The
-zero-dependency [`@vena/client`](clients/js/) JS/TS client, a typed
+zero-dependency [`@vena/client`](clients/) JS/TS client, a typed
 client generator from OpenAPI (`clients/gen-client.mjs`), and thin
 adapters for **Next.js, React, Vue/Nuxt, Svelte/SvelteKit, and
-Angular** live in [`clients/`](clients/). Any backend (Laravel,
+Angular** live in [`clients/`](clients/). The client is a
+publishable npm package (version pinned to the framework, adapters
+as `@vena/client/adapters/*` subpath exports with optional bounded
+peer dependencies, zero runtime dependencies, no lifecycle
+scripts); `node scripts/npm-adapter.mjs verify` pins every shipped
+file by SHA-256 and fails closed on drift, and `pack` writes a
+deterministic tarball. Any backend (Laravel,
 Rails, Django, FastAPI, Phoenix, Nest) integrates over HTTP/JSON +
 OpenAPI, WebSocket/SSE, or the shared SQLite file. Full guide:
 [INTEROP.md](INTEROP.md).
@@ -1505,10 +1526,10 @@ Done in v0.4.0: long-lived SSE push, streaming HTTP/2 responses,
 WebSocket-over-TLS, cluster HMAC auth + heartbeat/TTL presence,
 pool health-check/reconnect, IPv6 Postgres.
 
-1. Queue compaction automation.
-
 Done since v0.4.1: WebP (lossless VP8L) and AVIF encode, EXIF
-orientation, disk variant cache in `vena-image`.
+orientation, disk variant cache in `vena-image`; queue compaction
+automation (below); `@vena/client` as a publishable npm package with
+adapter subpath exports and fail-closed pin/checksum verification.
 
 ## Contributing
 

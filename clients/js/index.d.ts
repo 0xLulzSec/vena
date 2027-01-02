@@ -27,3 +27,5 @@ export interface VenaClient {
     { close(): void; source: EventSource; on(name: string): void };
 }
 export function createClient(options?: ClientOptions): VenaClient;
+export function validateBaseUrl(baseUrl: string): string;
+export function validatePath(path: string): string;

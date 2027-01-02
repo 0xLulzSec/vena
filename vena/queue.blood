@@ -3,6 +3,33 @@ namespace vena
 // Queues & jobs, Laravel style: handlers enqueue named jobs with a
 // string payload (JSON by convention); a worker loop in the app's main
 // pops and processes them. The store is shared across workers.
+//
+// Every dimension is bounded and fail-closed: capacity, name/payload
+// size, run_at, attempt counts, and job ids all have hard ceilings, so
+// a viral MAX value (u64::MAX run_at, backoff, capacity, attempts)
+// can neither overflow arithmetic nor brick the queue forever — the
+// push is rejected (id 0 / false) or the value saturates at the cap.
+
+// Hard ceiling for queue_open_with_capacity (0 stays the explicit
+// unbounded opt-in; anything above this clamps down to it).
+pub const QUEUE_CAPACITY_MAX: u64 = 1000000
+pub const QUEUE_JOB_NAME_MAX: u64 = 256
+pub const QUEUE_JOB_PAYLOAD_MAX: u64 = 65536
+// 9999-12-31T23:59:59Z: a run_at past this is a bug or an attack,
+// never a real schedule.
+pub const QUEUE_RUN_AT_MAX: u64 = 253402300799
+pub const QUEUE_ATTEMPTS_MAX: u64 = 1000000
+// Ids stop here (2^62) so next_id = id + 1 can never overflow.
+pub const QUEUE_ID_MAX: u64 = 4611686018427387904
+
+// True when a job's fields are inside every bound. Pushes outside
+// them are rejected, never stored.
+pub fn queue_job_within_bounds(name: str, payload: str, run_at: u64, max_attempts: u64) -> bool {
+    !name.is_empty() && name.len() <= QUEUE_JOB_NAME_MAX
+        && payload.len() <= QUEUE_JOB_PAYLOAD_MAX
+        && run_at <= QUEUE_RUN_AT_MAX
+        && max_attempts <= QUEUE_ATTEMPTS_MAX
+}
 
 pub struct Job {
     name: str,
@@ -31,7 +58,12 @@ pub fn queue_open() -> std.sync.Shared<std.sync.Mutex<QueueStore>> {
 }
 
 pub fn queue_open_with_capacity(capacity: u64) -> std.sync.Shared<std.sync.Mutex<QueueStore>> {
-    std.sync.Shared.new_mutex(QueueStore { jobs: [], dead: [], done: 0, next_id: 1, capacity })
+    let bounded: u64 = if capacity > QUEUE_CAPACITY_MAX { QUEUE_CAPACITY_MAX } else { capacity }
+    std.sync.Shared.new_mutex(QueueStore { jobs: [], dead: [], done: 0, next_id: 1, capacity: bounded })
+}
+
+pub fn queue_capacity(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>) -> u64 {
+    std.sync.Shared.with_mutex(queue, { mut store => store.capacity })
 }
 
 // False when the queue is full (backpressure) — the job is not stored.
@@ -43,7 +75,13 @@ pub fn queue_push(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, name: str,
 // max_attempts failures (0 = retry forever). Returns the job id,
 // or 0 when the queue is at capacity.
 pub fn queue_push_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, name: str, payload: str, run_at: u64, max_attempts: u64) -> u64 {
+    if !queue_job_within_bounds(name, payload, run_at, max_attempts) {
+        return 0
+    }
     std.sync.Shared.with_mutex(queue, { mut store =>
+        if store.next_id >= QUEUE_ID_MAX {
+            return 0
+        }
         if store.capacity > 0 && store.jobs.len() >= store.capacity {
             return 0
         }
@@ -78,7 +116,7 @@ pub fn queue_pop_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, now: u64
         // Remove in place: shifting the tail beats cloning every
         // remaining job into a fresh Vec on each pop.
         let job: Job = try { store.jobs.remove(best)? } catch { _ => return .None }
-        store.done += 1
+        if store.done < QUEUE_ID_MAX { store.done += 1 }
         .Some(move job)
     })
 }
@@ -87,15 +125,33 @@ pub fn queue_pop_at(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, now: u64
 // (base * 2^attempts, capped at 1h), or dead-letter when attempts
 // reach max_attempts. Returns true when requeued.
 pub fn queue_fail(queue: std.sync.Shared<std.sync.Mutex<QueueStore>>, job: Job, now: u64, base_backoff: u64) -> bool {
+    if job.id == 0 || job.id >= QUEUE_ID_MAX
+        || !queue_job_within_bounds(job.name, job.payload, 0, job.max_attempts)
+        || job.attempts > QUEUE_ATTEMPTS_MAX {
+        return false
+    }
     std.sync.Shared.with_mutex(queue, { mut store =>
+        // A job already pending or dead-lettered cannot be failed
+        // again — duplicate fail must not duplicate the job.
+        for existing in store.jobs {
+            if existing.id == job.id { return false }
+        }
+        for existing in store.dead {
+            if existing.id == job.id { return false }
+        }
         let failed: Job = job.clone()
-        failed.attempts += 1
+        if failed.attempts < QUEUE_ATTEMPTS_MAX { failed.attempts += 1 }
         let requeued: bool = false
         let full: bool = store.capacity > 0 && store.jobs.len() >= store.capacity
         if !full && (failed.max_attempts == 0 || failed.attempts < failed.max_attempts) {
+            // Saturating backoff: a viral base_backoff/now saturates at
+            // the 1h delay cap / RUN_AT_MAX instead of overflowing.
             let shift: u64 = if failed.attempts > 10 { 10 } else { failed.attempts }
-            let delay: u64 = base_backoff * (1 << shift)
-            failed.run_at = now + if delay > 3600 { 3600 } else { delay }
+            let base: u64 = if base_backoff > 3600 { 3600 } else { base_backoff }
+            let raw_delay: u64 = base * (1 << shift)
+            let delay: u64 = if raw_delay > 3600 { 3600 } else { raw_delay }
+            let start: u64 = if now > QUEUE_RUN_AT_MAX { QUEUE_RUN_AT_MAX } else { now }
+            failed.run_at = if start > QUEUE_RUN_AT_MAX - delay { QUEUE_RUN_AT_MAX } else { start + delay }
             store.jobs.push(failed.clone())
             requeued = true
         } else if store.capacity == 0 || store.dead.len() < store.capacity {

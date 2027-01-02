@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "hardening/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  npm-adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify @vena/client pins and checksums (fail-closed)
+        run: node scripts/npm-adapter.mjs verify
+      - name: Adversarial client/adapter tests
+        run: node --test "clients/test/*.test.mjs"
+      - name: Pack deterministic tarball and verify it
+        run: |
+          node scripts/npm-adapter.mjs pack /tmp/vena-client.tgz
+          node scripts/npm-adapter.mjs verify-tarball /tmp/vena-client.tgz
+      - name: Verify repository checksums
+        run: sha256sum -c SHA256SUMS

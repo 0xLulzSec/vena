@@ -318,7 +318,7 @@ app.after(vena.cors_headers)</code></pre>
 <h2>Queues</h2>
 <pre><code>ctx.enqueue("note-created", "{\"id\":42}")
 ctx.enqueue_delayed("send-email", payload, 60, 5)</code></pre>
-<p>Queues support delays, exponential-backoff retries, and dead-lettering. <code>queue_persist_open(path)</code> adds an append-only event log that survives restarts with at-least-once delivery.</p>
+<p>Queues support delays, exponential-backoff retries, and dead-lettering. <code>queue_persist_open(path)</code> adds an append-only event log that survives restarts with at-least-once delivery. The log compacts itself automatically (before appends and on open, once history outweighs live jobs ~4x), replay is fail-closed against malformed or out-of-bounds events, and every queue dimension is hard-capped.</p>
 "#,
         },
         Page {
@@ -446,7 +446,7 @@ await vena.post("/api/notes", { title: "hello vena" });</code></pre>
 <li><strong>Svelte/SvelteKit</strong> — store.</li>
 <li><strong>Angular</strong> — <code>VenaService</code> returning Observables.</li>
 </ul>
-<p>Adapters are intentionally thin and are not yet published as official npm packages.</p>
+<p>Adapters are intentionally thin and ship inside the publishable <code>@vena/client</code> npm package as subpath exports (<code>@vena/client/adapters/next</code>, <code>react</code>, <code>vue</code>, <code>svelte</code>, <code>angular</code>), version-pinned to the framework with optional bounded peer dependencies, zero runtime dependencies, no lifecycle scripts, and SHA-256-pinned shipped files verified fail-closed before packing.</p>
 <h2>Other backends</h2>
 <p>Laravel, Rails, Django, FastAPI, Phoenix, and Nest can integrate over the generated OpenAPI document, JSON APIs, WebSocket/SSE channels, or the shared SQLite file. There is no GraphQL, gRPC, or OAuth/SSO layer yet.</p>
 "#,
