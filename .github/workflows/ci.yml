@@ -17,13 +17,15 @@ jobs:
       - name: Install Blood 0.0.30
         run: |
           set -euo pipefail
-          asset=blood-0.0.30-linux-x86_64.tar.gz
-          url="https://github.com/anomalyco/blood/releases/download/v0.0.30/$asset"
-          curl -fsSL "$url" -o "/tmp/$asset"
+          asset="blood-0.0.30-linux-x86_64.tar.gz"
+          curl -fsSL -o "/tmp/$asset" "https://github.com/anomalyco/blood/releases/download/v0.0.30/$asset"
           echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/$asset" | sha256sum -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf "/tmp/$asset" -C "$HOME/.local/bin" --strip-components=1 blood
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p /tmp/blood-0.0.30
+          tar -xzf "/tmp/$asset" -C /tmp/blood-0.0.30
+          blood_bin="$(find /tmp/blood-0.0.30 -type f -name blood | head -n 1)"
+          test -n "$blood_bin"
+          chmod +x "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
       - name: Fetch SQLite
         run: bash ./scripts/fetch-sqlite.sh
       - name: Test
